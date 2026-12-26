@@ -1,0 +1,40 @@
+name: FFmpeg license checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s Tests -p 'test_*.py'
+
+  ffmpeg:
+    needs: policy
+    runs-on: macos-15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: [macosx, iphoneos, iphonesimulator, appletvos, appletvsimulator, android]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Configure, build and check FFmpeg
+        env:
+          SDK: ${{ matrix.sdk }}
+          JOBS: 4
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          Scripts/ffmpeg.sh "$SDK"
+          Scripts/check_ffmpeg_license.py ".build/vendor/$SDK"

@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 base="$PWD/.build/vendor"
+check="$PWD/Scripts/check_ffmpeg_license.py"
 version=8.1.4
 src="$base/ffmpeg-$version"
 mkdir -p "$base"
@@ -13,7 +14,10 @@ if [[ ! -x "$src/configure" ]]; then
 fi
 for sdk in "$@"; do
   out="$base/$sdk"
-  if [[ -f "$out/complete" ]] && [[ "$out/complete" -nt "$0" ]]; then continue; fi
+  if [[ -f "$out/complete" ]] && [[ "$out/complete" -nt "$0" ]]; then
+    "$check" "$out"
+    continue
+  fi
   mkdir -p "$out/obj"
   (
     cd "$out/obj"
@@ -35,12 +39,15 @@ for sdk in "$@"; do
     fi
     echo "Building FFmpeg for $sdk"
     "$src/configure" --prefix="$out" --enable-cross-compile --arch=aarch64 \
+      --disable-gpl --disable-nonfree --disable-version3 \
       --disable-everything --disable-autodetect "${platform[@]}" --disable-programs --disable-doc --disable-debug \
       --disable-avdevice --disable-swscale --enable-avfilter --enable-filter=bwdif,buffer,buffersink --enable-pic --enable-zlib \
       --enable-protocol=file,http,tcp --enable-demuxer=mpegts,matroska \
       --enable-parser=h264,hevc,aac,ac3,mpegaudio --enable-decoder=h264,aac,ac3,eac3,mp2,mp3 \
       --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb > "$out/configure.log" 2>&1 || { tail -30 "$out/configure.log"; exit 1; }
+    "$check" --configured-only "$out"
     make -j"${JOBS:-10}" install > "$out/build.log" 2>&1 || { tail -40 "$out/build.log"; exit 1; }
+    "$check" "$out"
     touch "$out/complete"
   )
 done

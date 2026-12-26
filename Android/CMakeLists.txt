@@ -6,6 +6,12 @@ endif()
 set(core "${CMAKE_CURRENT_LIST_DIR}/../Sources/CFandir")
 set(ff "${CMAKE_CURRENT_LIST_DIR}/../.build/vendor/android")
 add_library(fandir SHARED "${core}/Reader.c" "${core}/Fields.c")
+# Also guard direct CMake builds that reuse an existing FFmpeg installation.
+find_program(HOST_PYTHON NAMES python3 REQUIRED NO_CMAKE_FIND_ROOT_PATH)
+add_custom_target(check_ffmpeg_license
+    COMMAND "${HOST_PYTHON}" "${CMAKE_CURRENT_LIST_DIR}/../Scripts/check_ffmpeg_license.py" "${ff}"
+    VERBATIM)
+add_dependencies(fandir check_ffmpeg_license)
 target_compile_features(fandir PRIVATE c_std_17)
 target_compile_options(fandir PRIVATE -Wall -Wextra -Werror)
 target_include_directories(fandir PUBLIC "${core}/include" PRIVATE "${ff}/include")

@@ -1,0 +1,44 @@
+name: FandirLab
+options:
+  deploymentTarget:
+    iOS: "18.0"
+    tvOS: "18.0"
+settings:
+  base:
+    ARCHS: arm64
+packages:
+  FandirPlayer:
+    path: ..
+targetTemplates:
+  Lab:
+    type: application
+    sources:
+      - Lab.swift
+      - path: Media
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - package: FandirPlayer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.fandir.player.lab
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Fandir Lab
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+    scheme: {}
+targets:
+  FandirLab:
+    templates: [Lab]
+    platform: iOS
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+  FandirLabTV:
+    templates: [Lab]
+    platform: tvOS

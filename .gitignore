@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+Vendor/
+Demo/Media/
+*.xcodeproj/
+.DS_Store

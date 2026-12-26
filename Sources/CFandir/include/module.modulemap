@@ -1,0 +1,4 @@
+module CFandir {
+    header "CFandir.h"
+    export *
+}

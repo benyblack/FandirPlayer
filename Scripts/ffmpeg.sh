@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Build the same minimal codec set for the Apple and Android adapters.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+base="$PWD/.build/vendor"
+version=8.1.4
+src="$base/ffmpeg-$version"
+mkdir -p "$base"
+if [[ ! -x "$src/configure" ]]; then
+  curl -fsSL "https://ffmpeg.org/releases/ffmpeg-$version.tar.xz" -o "$src.tar.xz"
+  echo "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac  $src.tar.xz" | shasum -a 256 -c -
+  tar xf "$src.tar.xz" -C "$base"
+fi
+for sdk in "$@"; do
+  out="$base/$sdk"
+  if [[ -f "$out/complete" ]] && [[ "$out/complete" -nt "$0" ]]; then continue; fi
+  mkdir -p "$out/obj"
+  (
+    cd "$out/obj"
+    case "$sdk" in
+      macosx) triple=arm64-apple-macos14.0 ;;
+      iphoneos) triple=arm64-apple-ios18.0 ;;
+      iphonesimulator) triple=arm64-apple-ios18.0-simulator ;;
+      appletvos) triple=arm64-apple-tvos18.0 ;;
+      appletvsimulator) triple=arm64-apple-tvos18.0-simulator ;;
+      android)
+        ndk="${ANDROID_NDK_HOME:-$HOME/Library/Android/sdk/ndk/29.0.14206865}"
+        bin="$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin" ;;
+      *) exit 2 ;;
+    esac
+    if [[ "$sdk" = android ]]; then
+      platform=(--target-os=android --cc="$bin/aarch64-linux-android26-clang" --ar="$bin/llvm-ar" --ranlib="$bin/llvm-ranlib" --nm="$bin/llvm-nm" --strip="$bin/llvm-strip")
+    else
+      platform=(--target-os=darwin --cc="xcrun --sdk $sdk clang -target $triple" --sysroot="$(xcrun --sdk "$sdk" --show-sdk-path)" --enable-securetransport --enable-protocol=https,tls)
+    fi
+    echo "Building FFmpeg for $sdk"
+    "$src/configure" --prefix="$out" --enable-cross-compile --arch=aarch64 \
+      --disable-everything --disable-autodetect "${platform[@]}" --disable-programs --disable-doc --disable-debug \
+      --disable-avdevice --disable-swscale --disable-avfilter --enable-pic --enable-zlib \
+      --enable-protocol=file,http,tcp --enable-demuxer=mpegts,matroska \
+      --enable-parser=h264,hevc,aac,ac3,mpegaudio --enable-decoder=aac,ac3,eac3,mp2,mp3 \
+      --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb > "$out/configure.log" 2>&1 || { tail -30 "$out/configure.log"; exit 1; }
+    make -j"${JOBS:-10}" install > "$out/build.log" 2>&1 || { tail -40 "$out/build.log"; exit 1; }
+    touch "$out/complete"
+  )
+done

@@ -1,5 +1,6 @@
 import UIKit
 import AVFoundation
+import CoreImage
 import FandirPlayer
 import TVVLCKit
 
@@ -142,31 +143,20 @@ final class Bench: UIViewController {
     // Use sampled pixel changes for moving test patterns. This is deliberately
     // opt-in because a legitimate still scene can also have identical pixels.
     // No image or sample values leave this process.
+    // Hardware surfaces can use a tiled or compressed layout. Core Image
+    // converts those into a small, owned, linear raster before comparison.
+    private lazy var sampler = CIContext(options: [.cacheIntermediates: false])
     private var lastPattern: [UInt8]?
     private func contentChanged(_ image: CVPixelBuffer) -> Bool {
-        guard CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return false }
-        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
-        let planar = CVPixelBufferIsPlanar(image)
-        let base = planar ? CVPixelBufferGetBaseAddressOfPlane(image, 0) : CVPixelBufferGetBaseAddress(image)
-        let pitch = planar ? CVPixelBufferGetBytesPerRowOfPlane(image, 0) : CVPixelBufferGetBytesPerRow(image)
-        let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
-        let pixelBytes: Int
-        switch CVPixelBufferGetPixelFormatType(image) {
-        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-             kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: pixelBytes = 2
-        case kCVPixelFormatType_32BGRA: pixelBytes = 4
-        default: pixelBytes = 1
-        }
-        guard let base, pitch >= width * pixelBytes, width > 0, height > 0 else { return false }
-        let bytes = base.assumingMemoryBound(to: UInt8.self)
-        var pattern = [UInt8]()
-        pattern.reserveCapacity(32 * 18)
-        for y in 0..<18 {
-            let start = (2 * y + 1) * height / 36 * pitch
-            for x in 0..<32 {
-                let column = (2 * x + 1) * width / 64
-                pattern.append(bytes[start + column * pixelBytes + (pixelBytes > 1 ? 1 : 0)])
-            }
+        let input = CIImage(cvPixelBuffer: image)
+        let size = input.extent.size
+        guard size.width > 0, size.height > 0 else { return false }
+        let scaled = input.transformed(by: CGAffineTransform(scaleX: 32 / size.width, y: 18 / size.height))
+        var pattern = [UInt8](repeating: 0, count: 32 * 18 * 4)
+        pattern.withUnsafeMutableBytes { raw in
+            sampler.render(scaled, toBitmap: raw.baseAddress!, rowBytes: 32 * 4,
+                           bounds: CGRect(x: 0, y: 0, width: 32, height: 18),
+                           format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
         }
         defer { lastPattern = pattern }
         return lastPattern != pattern

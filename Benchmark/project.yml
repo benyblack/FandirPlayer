@@ -19,6 +19,6 @@ targets:
         ARCHS: arm64
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Info.plist
-        MARKETING_VERSION: 0.1.5
-        CURRENT_PROJECT_VERSION: 6
+        MARKETING_VERSION: 0.1.6
+        CURRENT_PROJECT_VERSION: 7
     scheme: {}

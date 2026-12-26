@@ -21,7 +21,42 @@ struct AnnexB {
     }
 }
 
+protocol PictureDecoder: AnyObject {
+    var hardware: Bool { get }
+    func decode(_ input: FPSample) throws -> [CMSampleBuffer]
+    func drain() throws -> [CMSampleBuffer]
+}
+
+// Resolve a route once per stream. The reader always delivers compressed access
+// units. Platforms may use a different backend without changing the demuxer.
 final class Video {
+    private var backend: PictureDecoder?
+    private let live: Bool
+    init(live: Bool = false) { self.live = live }
+    var hardware: Bool { backend?.hardware ?? false }
+    var deinterlacing: Bool { backend is FieldDecoder }
+
+    func decode(_ input: FPSample) throws -> [CMSampleBuffer] {
+        if backend == nil {
+            if input.kind == FP_H264 && input.interlaced != 0 {
+                backend = try FieldDecoder()
+            } else {
+                // The H.264 decoder reports the reorder delay. Without a trusted
+                // depth (including parser-only HEVC), retain conservative ordering.
+                let known = input.kind == FP_H264 && input.reorder_depth > 0
+                let depth = live && known ? min(16, Int(input.reorder_depth)) : 6
+                backend = NativeDecoder(depth: depth)
+            }
+        }
+        return try backend?.decode(input) ?? []
+    }
+
+    func drain() throws -> [CMSampleBuffer] { try backend?.drain() ?? [] }
+}
+
+private final class NativeDecoder: PictureDecoder {
+    private let depth: Int
+    init(depth: Int) { self.depth = depth }
     private var session: VTDecompressionSession?
     private var format: CMVideoFormatDescription?
     private var parameters: [Int: Data] = [:]
@@ -65,7 +100,7 @@ final class Video {
         }
     }
 
-    func decode(_ input: FPSample) throws -> CMSampleBuffer? {
+    func decode(_ input: FPSample) throws -> [CMSampleBuffer] {
         let hevc = input.kind == FP_HEVC
         let bytes = UnsafeBufferPointer(start: input.data, count: Int(input.size))
         var payload = Data()
@@ -83,9 +118,9 @@ final class Video {
             withUnsafeBytes(of: &length) { payload.append(contentsOf: $0) }
             payload.append(contentsOf: bytes[range])
         }
-        guard picture else { return nil }
+        guard picture else { return [] }
         if session == nil {
-            guard input.key_frame != 0 else { return nil }
+            guard input.key_frame != 0 else { return [] }
             try configure(hevc: hevc)
         }
         guard let session, let format else { throw PlayerError("Missing decoder") }
@@ -105,19 +140,9 @@ final class Video {
             }, "Decode picture")
         try check(output.status, "Video output")
         guard let image = output.image else { throw PlayerError("Decoder returned no picture") }
-        var description: CMVideoFormatDescription?
-        try check(CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image,
-            formatDescriptionOut: &description), "Describe picture")
-        guard let description else { throw PlayerError("No pixel format") }
-        var timing = CMSampleTimingInfo(duration: input.duration, presentationTimeStamp: input.time,
-                                        decodeTimeStamp: .invalid)
-        var sample: CMSampleBuffer?
-        try check(CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: image,
-            formatDescription: description, sampleTiming: &timing, sampleBufferOut: &sample), "Prepare picture")
-        guard let sample else { throw PlayerError("Missing picture") }
-        pending.append(sample)
+        pending.append(try pictureBuffer(image, pts: input.time, duration: input.duration))
         pending.sort { $0.presentationTimeStamp < $1.presentationTimeStamp }
-        return pending.count > 6 ? pending.removeFirst() : nil
+        return pending.count > depth ? [pending.removeFirst()] : []
     }
 
     func drain() -> [CMSampleBuffer] {

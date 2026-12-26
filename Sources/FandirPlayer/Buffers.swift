@@ -55,3 +55,16 @@ struct Stereo {
                           count: Int(input.size) / 4)
     }
 }
+
+func pictureBuffer(_ image: CVPixelBuffer, pts: CMTime, duration: CMTime) throws -> CMSampleBuffer {
+    var description: CMVideoFormatDescription?
+    try check(CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image,
+        formatDescriptionOut: &description), "Describe picture")
+    guard let description else { throw PlayerError("No pixel format") }
+    var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
+    var sample: CMSampleBuffer?
+    try check(CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: image,
+        formatDescription: description, sampleTiming: &timing, sampleBufferOut: &sample), "Prepare picture")
+    guard let sample else { throw PlayerError("Missing picture") }
+    return sample
+}

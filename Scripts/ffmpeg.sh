@@ -36,9 +36,9 @@ for sdk in "$@"; do
     echo "Building FFmpeg for $sdk"
     "$src/configure" --prefix="$out" --enable-cross-compile --arch=aarch64 \
       --disable-everything --disable-autodetect "${platform[@]}" --disable-programs --disable-doc --disable-debug \
-      --disable-avdevice --disable-swscale --disable-avfilter --enable-pic --enable-zlib \
+      --disable-avdevice --disable-swscale --enable-avfilter --enable-filter=bwdif,buffer,buffersink --enable-pic --enable-zlib \
       --enable-protocol=file,http,tcp --enable-demuxer=mpegts,matroska \
-      --enable-parser=h264,hevc,aac,ac3,mpegaudio --enable-decoder=aac,ac3,eac3,mp2,mp3 \
+      --enable-parser=h264,hevc,aac,ac3,mpegaudio --enable-decoder=h264,aac,ac3,eac3,mp2,mp3 \
       --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb > "$out/configure.log" 2>&1 || { tail -30 "$out/configure.log"; exit 1; }
     make -j"${JOBS:-10}" install > "$out/build.log" 2>&1 || { tail -40 "$out/build.log"; exit 1; }
     touch "$out/complete"

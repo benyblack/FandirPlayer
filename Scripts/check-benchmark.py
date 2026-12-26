@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory() as folder:
         base = f"http://127.0.0.1:{server.server_port}"
         suite = tmp / "suite.json"
         suite.write_text(json.dumps([
-            dict(id="control-ts", description="Control TS", kindHint="mpegTransportStream", url=base + "/local.ts"),
+            dict(id="control-ts", isLive=True, description="Control TS", kindHint="mpegTransportStream", url=base + "/local.ts"),
             dict(id="control-hls", description="Control HLS", kindHint="hls", url=base + "/local.m3u8")
         ]))
         try:

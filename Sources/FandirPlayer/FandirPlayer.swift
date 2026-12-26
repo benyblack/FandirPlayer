@@ -6,12 +6,16 @@ import Combine
 /// The host app owns audio session policy and background handling.
 @MainActor
 public final class FandirPlayer: ObservableObject {
+    public enum Mode: Sendable { case onDemand, live }
     public enum State: Equatable, Sendable {
         case idle, opening, playing, paused, ended, stopped, failed(String)
     }
 
     @Published public private(set) var state: State = .idle
     @Published public private(set) var hardwareDecoding = false
+    @Published public private(set) var deinterlacing = false
+    @Published public private(set) var isBuffering = false
+    @Published public private(set) var rebufferCount = 0
     public let displayLayer = AVSampleBufferDisplayLayer()
     private let pipeline: Pipeline
     public var position: TimeInterval { pipeline.clock.currentTime().seconds }
@@ -23,16 +27,21 @@ public final class FandirPlayer: ObservableObject {
 
     deinit { pipeline.cancel() }
 
-    public func start(_ url: URL) {
+    public func start(_ url: URL, mode: Mode = .onDemand) {
         guard state == .idle else { return }
         state = .opening
         let source = url.isFileURL ? url.path : url.absoluteString
-        pipeline.start(source) { [weak self] event in
+        pipeline.start(source, live: mode == .live) { [weak self] event in
             guard let self, self.state != .stopped else { return }
+            self.isBuffering = false
             switch event {
-            case .started(let hardware):
+            case .started(let hardware, let fields):
+                self.deinterlacing = fields
                 self.hardwareDecoding = hardware
                 self.state = .playing
+            case .buffering(let waiting, let count):
+                self.isBuffering = waiting
+                self.rebufferCount = count
             case .finished: self.state = .ended
             case .failed(let reason): self.state = .failed(reason)
             }
@@ -53,14 +62,15 @@ public final class FandirPlayer: ObservableObject {
 
     public func stop() {
         pipeline.cancel()
+        isBuffering = false
         state = .stopped
     }
 }
 
-// Decode and enqueue on a single worker. The lock protects cancellation, pause,
+// Decode and enqueue on the presentation worker. The lock protects cancellation, pause,
 // and rate changes. Reader lifetime extends through the worker's last read.
 private final class Pipeline: @unchecked Sendable {
-    enum Event: Sendable { case started(Bool), finished, failed(String) }
+    enum Event: Sendable { case started(Bool, Bool), buffering(Bool, Int), finished, failed(String) }
     typealias Listener = @MainActor @Sendable (Event) -> Void
     let clock = AVSampleBufferRenderSynchronizer()
     private let audio = AVSampleBufferAudioRenderer()
@@ -70,6 +80,11 @@ private final class Pipeline: @unchecked Sendable {
     private var stopped = false
     private var paused = false
     private var running = false
+    private var held = false
+    private var live = false
+    private var anchor: CMTime?
+    private var videoEnd = CMTime.zero
+    private var stagedAudio: [CMSampleBuffer] = []
     private var end = CMTime.zero
     private var videoCount = 0
     private var audioCount = 0
@@ -95,12 +110,14 @@ private final class Pipeline: @unchecked Sendable {
         lock.withLock {
             guard !stopped else { return }
             paused = value
-            clock.rate = value ? 0 : 1
+            clock.rate = value || held ? 0 : 1
         }
     }
 
-    func start(_ source: String, listener: @escaping Listener) {
+    func start(_ source: String, live: Bool, listener: @escaping Listener) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
+            self.live = live
+            decoder = Video(live: live)
             do {
                 try run(source, listener: listener)
                 cancel()
@@ -131,15 +148,27 @@ private final class Pipeline: @unchecked Sendable {
         try lock.withLock {
             if stopped { throw CancellationError() }
             running = true
-            clock.setRate(1, time: .zero)
+            clock.setRate(1, time: anchor ?? .zero)
         }
-        let hardware = decoder.hardware
-        DispatchQueue.main.async { listener(.started(hardware)) }
+        let hardware = decoder.hardware, fields = decoder.deinterlacing
+        DispatchQueue.main.async { listener(.started(hardware, fields)) }
     }
 
     private func enqueue(_ frame: CMSampleBuffer, video: Bool, listener: @escaping Listener) throws {
         let pts = frame.presentationTimeStamp
         let duration = frame.duration.isNumeric ? frame.duration : .zero
+        if live && anchor == nil {
+            if !video {
+                if stagedAudio.count == LivePolicy.maxAudioPreroll { stagedAudio.removeFirst() }
+                stagedAudio.append(frame)
+                return
+            }
+            // Join at the first displayable picture. A live source may have
+            // seconds of undecodable material before the first random access point.
+            anchor = pts
+            clock.setRate(0, time: pts)
+        }
+        if let anchor, !video && pts + duration <= anchor { return }
         // Bound read-ahead and break preroll if either renderer fills first.
         while !(video ? screen.isReadyForMoreMediaData : audio.isReadyForMoreMediaData)
                 || (running && pts.seconds > clock.currentTime().seconds + 0.75) {
@@ -150,13 +179,63 @@ private final class Pipeline: @unchecked Sendable {
         if video {
             screen.enqueue(frame)
             videoCount += 1
+            videoEnd = max(videoEnd, pts + duration)
+            if live && videoCount == 1 {
+                let staged = stagedAudio
+                stagedAudio.removeAll()
+                for sample in staged { try enqueue(sample, video: false, listener: listener) }
+            }
         } else {
             audio.enqueue(frame)
             audioCount += 1
         }
         end = max(end, pts + duration)
-        if videoCount >= 3 && (audioCount > 0 || videoCount >= 6) {
+        if let anchor {
+            if (videoEnd - anchor).seconds >= LivePolicy.prerollSeconds || videoCount >= 4 {
+                try begin(listener)
+            }
+        } else if videoCount >= 3 && (audioCount > 0 || videoCount >= 6) {
             try begin(listener)
+        }
+    }
+
+    private func consume(_ input: FPSample, listener: @escaping Listener) throws {
+        try autoreleasepool {
+            if input.kind == FP_PCM {
+                try enqueue(stereo.make(input), video: false, listener: listener)
+            } else {
+                for frame in try decoder.decode(input) {
+                    try enqueue(frame, video: true, listener: listener)
+                }
+            }
+        }
+    }
+
+    private func stream(_ buffer: LiveBuffer, listener: @escaping Listener) throws {
+        var policy = LivePolicy()
+        buffer.start()
+        defer { buffer.finish() }
+        while true {
+            try checkPlayback()
+            let ahead = (videoEnd - clock.currentTime()).seconds
+            let read = try buffer.next { level in
+                policy.update(running: running, videoAhead: ahead, input: level)
+            }
+            let waiting = policy.buffering
+            if waiting != held {
+                lock.withLock {
+                    held = waiting
+                    clock.rate = held || paused || stopped ? 0 : 1
+                }
+                let count = policy.recoveries
+                DispatchQueue.main.async { listener(.buffering(waiting, count)) }
+            }
+            switch read {
+            case .wait: continue
+            case .end: return
+            case .packet(let packet):
+                try packet.withSample { try consume($0, listener: listener) }
+            }
         }
     }
 
@@ -171,23 +250,22 @@ private final class Pipeline: @unchecked Sendable {
             if stopped { throw CancellationError() }
             self.reader = reader
         }
-        guard fp_open(reader, source) == 0 else { throw PlayerError(String(cString: fp_error(reader))) }
+        let status = live ? fp_open_live(reader, source) : fp_open(reader, source)
+        guard status == 0 else { throw PlayerError(String(cString: fp_error(reader))) }
         if fp_has_audio(reader) != 0 { clock.addRenderer(audio) }
-        var input = FPSample()
-        while true {
-            try checkPlayback()
-            let status = fp_read(reader, &input)
-            if status < 0 { throw PlayerError(String(cString: fp_error(reader))) }
-            if status == 0 { break }
-            try autoreleasepool {
-                if input.kind == FP_PCM {
-                    try enqueue(stereo.make(input), video: false, listener: listener)
-                } else if let frame = try decoder.decode(input) {
-                    try enqueue(frame, video: true, listener: listener)
-                }
+        if live {
+            try stream(LiveBuffer(reader: reader), listener: listener)
+        } else {
+            var input = FPSample()
+            while true {
+                try checkPlayback()
+                let result = fp_read(reader, &input)
+                if result < 0 { throw PlayerError(String(cString: fp_error(reader))) }
+                if result == 0 { break }
+                try consume(input, listener: listener)
             }
         }
-        for frame in decoder.drain() { try enqueue(frame, video: true, listener: listener) }
+        for frame in try decoder.drain() { try enqueue(frame, video: true, listener: listener) }
         guard videoCount > 0 else { throw PlayerError("No decodable video frames") }
         try begin(listener)
         while clock.currentTime() < end {

@@ -1,0 +1,155 @@
+import CFandir
+import Foundation
+
+/// Startup and recovery have different costs. Start on a short run of video,
+/// then require more headroom after each underrun. A full input queue or EOF
+/// must always be drainable, even with missing durations or a single track.
+struct LivePolicy {
+    static let maxBytes = 4 * 1024 * 1024
+    static let maxPackets = 256
+    static let maxVideoSeconds = 1.5
+    static let prerollSeconds = 0.06
+    static let maxAudioPreroll = 48
+    private(set) var recoveries = 0
+    private(set) var buffering = false
+    var recoverySeconds: Double { min(0.9, Double(recoveries) * 0.30) }
+
+    mutating func update(running: Bool, videoAhead: Double, input: LiveBuffer.Level) -> Bool {
+        if buffering {
+            if input.closed || input.full || input.seconds >= recoverySeconds { buffering = false }
+        } else if running && input.empty && !input.closed && videoAhead <= 0.015 {
+            recoveries += 1
+            buffering = true
+        }
+        return buffering
+    }
+}
+
+/// fp_read lends its bytes only until the next call. Copy the compressed access
+/// unit or PCM once at the worker boundary. No decoded video is retained here.
+struct OwnedSample {
+    private var metadata: FPSample
+    private let bytes: Data
+    var count: Int { bytes.count }
+    var videoDuration: Double {
+        metadata.kind == FP_PCM ? 0 : Double(max(0, metadata.duration_us)) / 1_000_000
+    }
+
+    init(_ input: FPSample) throws {
+        guard let data = input.data, input.size > 0, input.size <= LivePolicy.maxBytes else {
+            throw PlayerError("Invalid live packet size")
+        }
+        metadata = input
+        metadata.data = nil
+        bytes = Data(bytes: data, count: Int(input.size))
+    }
+
+    func withSample(_ body: (FPSample) throws -> Void) rethrows {
+        try bytes.withUnsafeBytes { raw in
+            var value = metadata
+            value.data = raw.bindMemory(to: UInt8.self).baseAddress
+            try body(value)
+        }
+    }
+}
+
+/// The producer owns the reader between start() and finish(). The presentation
+/// worker is the sole consumer. All queue state is protected by the condition.
+final class LiveBuffer: @unchecked Sendable {
+    struct Level {
+        let seconds: Double
+        let full, empty, closed: Bool
+    }
+
+    private let reader: OpaquePointer
+    private let condition = NSCondition()
+    private let group = DispatchGroup()
+    private var packets: [OwnedSample] = []
+    private var bytes = 0
+    private var duration = 0.0
+    private var blocked = false
+    private var closed = false
+    private var cancelled = false
+    private var failure: PlayerError?
+
+    init(reader: OpaquePointer) { self.reader = reader }
+
+    func start() {
+        DispatchQueue.global(qos: .userInitiated).async(group: group) { [self] in
+            var input = FPSample()
+            do {
+                while true {
+                    let status = fp_read(reader, &input)
+                    if status < 0 { throw PlayerError(String(cString: fp_error(reader))) }
+                    if status == 0 { break }
+                    guard push(try OwnedSample(input)) else { return }
+                }
+                close(nil)
+            } catch {
+                close(PlayerError(error.localizedDescription))
+            }
+        }
+    }
+
+    func finish() {
+        fp_cancel(reader)
+        condition.lock()
+        cancelled = true
+        condition.broadcast()
+        condition.unlock()
+        group.wait()
+    }
+
+    private var full: Bool {
+        packets.count >= LivePolicy.maxPackets || duration >= LivePolicy.maxVideoSeconds
+    }
+
+    func push(_ sample: OwnedSample) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        while !cancelled && (full || bytes + sample.count > LivePolicy.maxBytes) {
+            blocked = true
+            condition.broadcast()
+            condition.wait()
+        }
+        blocked = false
+        guard !cancelled else { return false }
+        packets.append(sample)
+        bytes += sample.count
+        duration += sample.videoDuration
+        condition.signal()
+        return true
+    }
+
+    private func close(_ error: PlayerError?) {
+        condition.lock()
+        failure = error
+        closed = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    enum Read { case wait, end, packet(OwnedSample) }
+
+    // Timed waits let the consumer check cancellation, playback position and
+    // renderer health even if the network is blocked inside av_read_frame.
+    func next(hold: (Level) -> Bool) throws -> Read {
+        condition.lock()
+        defer { condition.unlock() }
+        let level = Level(seconds: duration, full: full || blocked, empty: packets.isEmpty, closed: closed)
+        let holding = hold(level)
+        if packets.isEmpty && closed {
+            if let failure { throw failure }
+            return .end
+        }
+        if holding || packets.isEmpty {
+            _ = condition.wait(until: Date(timeIntervalSinceNow: 0.015))
+            return .wait
+        }
+        let packet = packets.removeFirst()
+        bytes -= packet.count
+        duration = max(0, duration - packet.videoDuration)
+        condition.signal()
+        return .packet(packet)
+    }
+}

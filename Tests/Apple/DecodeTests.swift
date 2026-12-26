@@ -10,7 +10,7 @@ final class DecodeTests: XCTestCase {
     }
 
     func testDecodeMatrix() throws {
-        for name in ["h264.ts", "hevc.ts", "h264.mkv", "hevc.mkv"] {
+        for name in ["h264.ts", "hevc.ts", "h264.mkv", "hevc.mkv", "tff.ts", "bff.ts"] {
             try decode(name)
         }
     }
@@ -33,14 +33,24 @@ final class DecodeTests: XCTestCase {
             if item.kind == FP_PCM {
                 let frame = try audio.make(item)
                 audioEnd = frame.presentationTimeStamp + frame.duration
-            } else if let frame = try video.decode(item) {
-                let image = try XCTUnwrap(frame.imageBuffer)
-                XCTAssertNotNil(CVPixelBufferGetIOSurface(image), "The display layer needs shareable images")
-                times.append(frame.presentationTimeStamp)
+            } else {
+                for frame in try video.decode(item) {
+                    let image = try XCTUnwrap(frame.imageBuffer)
+                    XCTAssertNotNil(CVPixelBufferGetIOSurface(image), "The display layer needs shareable images")
+                    times.append(frame.presentationTimeStamp)
+                }
             }
         }
-        times += video.drain().map(\.presentationTimeStamp)
-        XCTAssertEqual(times.count, 180)
+        times += try video.drain().map(\.presentationTimeStamp)
+        let fields = name.hasSuffix("ff.ts")
+        XCTAssertEqual(video.deinterlacing, fields)
+        XCTAssertEqual(times.count, fields ? 300 : 180)
+        if fields {
+            XCTAssertFalse(video.hardware)
+            for (a,b) in zip(times, times.dropFirst()) {
+                XCTAssertEqual((b-a).seconds, 0.020, accuracy: 0.001)
+            }
+        }
         XCTAssertEqual(times, times.sorted())
         XCTAssertEqual(audioEnd.seconds, 6, accuracy: 0.1)
         XCTAssertEqual(try XCTUnwrap(times.last).seconds, audioEnd.seconds, accuracy: 0.1)

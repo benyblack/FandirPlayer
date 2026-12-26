@@ -9,10 +9,12 @@ struct Trial: Decodable {
     let url: URL
     let timeout: Double
     let watch: Double
+    let live: Bool?
 }
 
 struct Result: Encodable {
     var status = "timeout"
+    var appRevision = Bundle.main.object(forInfoDictionaryKey: "FPRevision") as? String
     var pictureMs: Int?
     var motionMs: Int?
     var clockMs: Int?
@@ -21,6 +23,8 @@ struct Result: Encodable {
     var updates = 0
     var observedMs = 0
     var hardware: Bool?
+    var deinterlacing: Bool?
+    var rebuffers: Int?
     var error: String?
 }
 
@@ -74,7 +78,8 @@ final class Bench: UIViewController {
 
     private func run() async {
         let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let input = cache.appendingPathComponent("trial.json")
+        let command = ProcessInfo.processInfo.arguments.contains("--device-trial")
+        let input = (command ? FileManager.default.temporaryDirectory : cache).appendingPathComponent("trial.json")
         guard let data = try? Data(contentsOf: input),
               let trial = try? JSONDecoder().decode(Trial.self, from: data) else {
             titleLabel.text = "Run Scripts/benchmark.py to supply a trial."
@@ -85,6 +90,11 @@ final class Bench: UIViewController {
         let result = await measure(trial)
         // The host terminates the isolated process before starting the next trial.
         titleLabel.text = "  \(trial.engine.rawValue)   •   \(result.status)"
+        if command, let data = try? JSONEncoder().encode(result) {
+            print("FPRESULT:" + data.base64EncodedString())
+            fflush(stdout)
+            exit(0)
+        }
         let file = cache.appendingPathComponent("result.json")
         try? JSONEncoder().encode(result).write(to: file, options: .atomic)
         av?.pause()
@@ -99,7 +109,7 @@ final class Bench: UIViewController {
             p.displayLayer.frame = surface.bounds
             surface.layer.addSublayer(p.displayLayer)
             fandir = p
-            p.start(trial.url)
+            p.start(trial.url, mode: trial.live == true ? .live : .onDemand)
         case .avplayer:
             let item = AVPlayerItem(url: trial.url)
             let tap = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
@@ -133,9 +143,11 @@ final class Bench: UIViewController {
             if case .failed(let reason) = p.state {
                 let allowed = ["Open input", "Read stream information", "Find video", "Expected H.264 or HEVC",
                                "Unsupported audio", "Decode audio", "Invalid audio frame", "Start decoder",
-                               "Missing video parameter sets", "Video format changed", "Decode picture",
+                               "Decode fields", "Deinterlace", "Missing video parameter sets", "Video format changed", "Decode picture",
                                "Video output", "Read stream", "No decodable video frames"]
-                return (false, nil, allowed.first { reason.hasPrefix($0) } ?? "playback failure")
+                let stage = allowed.first { reason.hasPrefix($0) } ?? "playback failure"
+                let code = reason.split(separator: "(").last.flatMap { Int($0.dropLast()) }
+                return (false, nil, stage + (code.map { " (\($0))" } ?? ""))
             }
             image = p.displayLayer.sampleBufferRenderer.displayedPixelBuffer()
             time = p.position
@@ -204,7 +216,11 @@ final class Bench: UIViewController {
                 break
             }
         }
-        if let p = fandir, result.pictureMs != nil { result.hardware = p.hardwareDecoding }
+        if let p = fandir, result.pictureMs != nil {
+            result.hardware = p.hardwareDecoding
+            result.deinterlacing = p.deinterlacing
+            result.rebuffers = p.rebufferCount
+        }
         return result
     }
 }

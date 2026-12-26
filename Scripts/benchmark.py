@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from Benchmark.emby import movies
+from Benchmark.device import identify, run_tv
 
 LAB = ROOT / ".build/benchmark"
 BUNDLE = "dev.fandir.player.benchmark"
@@ -34,7 +35,7 @@ def run(device, cache, source, engine, args):
     temp = cache / "trial.tmp"
     result.unlink(missing_ok=True)
     try:
-        temp.write_text(json.dumps(dict(engine=engine, url=source["url"],
+        temp.write_text(json.dumps(dict(engine=engine, url=source["url"], live=source.get("isLive", False),
                                         timeout=args.timeout, watch=args.watch)))
         temp.replace(request)
         sim("launch", "--terminate-running-process", device, BUNDLE)
@@ -67,7 +68,9 @@ def main():
     ap.add_argument("--movie", action="append", help="Exact name@container, repeatable")
     ap.add_argument("suite", type=Path, nargs="?", help="Local JSON array of id, description, kindHint and url")
     ap.add_argument("--ids", nargs="+")
-    ap.add_argument("--device", help="Dedicated tvOS simulator UDID")
+    devices = ap.add_mutually_exclusive_group()
+    devices.add_argument("--apple-tv", help="Physical device ID with the signed benchmark app installed")
+    devices.add_argument("--device", help="Dedicated tvOS simulator UDID")
     ap.add_argument("--order-offset", type=int, default=0, help="Original zero-based position of a contiguous subset")
     ap.add_argument("--first-round", type=int, default=1)
     ap.add_argument("--rounds", type=int, default=1)
@@ -109,30 +112,38 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         ap.error("Another benchmark is running")
-    selected = LAB / "device"
-    if not args.device and not selected.exists():
-        selected.write_text(sim("create", "Fandir Benchmark TV",
-                                "com.apple.CoreSimulator.SimDeviceType.Apple-TV-4K-4th-generation-1080p"))
-    device = args.device or selected.read_text().strip()
-    sim("bootstatus", device, "-b", timeout=180)
-    app = LAB / "dd/Build/Products/Release-appletvsimulator/Benchmark.app"
-    sim("install", device, str(app), timeout=90)
-    cache = Path(sim("get_app_container", device, BUNDLE, "data")) / "Library/Caches"
-    cache.mkdir(exist_ok=True, parents=True)
+    if args.apple_tv:
+        device = args.apple_tv
+        model, version = identify(device)
+    else:
+        model = "simulator"
+        selected = LAB / "device"
+        if not args.device and not selected.exists():
+            selected.write_text(sim("create", "Fandir Benchmark TV",
+                                    "com.apple.CoreSimulator.SimDeviceType.Apple-TV-4K-4th-generation-1080p"))
+        device = args.device or selected.read_text().strip()
+        sim("bootstatus", device, "-b", timeout=180)
+        app = LAB / "dd/Build/Products/Release-appletvsimulator/Benchmark.app"
+        sim("install", device, str(app), timeout=90)
+        cache = Path(sim("get_app_container", device, BUNDLE, "data")) / "Library/Caches"
+        cache.mkdir(exist_ok=True, parents=True)
+        version = sim("getenv", device, "SIMULATOR_RUNTIME_VERSION", check=False)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out = LAB / (stamp + ".jsonl")
     print(out, flush=True)
-    version = sim("getenv", device, "SIMULATOR_RUNTIME_VERSION", check=False)
     build = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], text=True).strip()
     with out.open("x") as f:
         for index, (r, src, engine) in enumerate(schedule(sources, args.rounds, args.first_round, args.order_offset)):
             if index:
                 time.sleep(args.gap)
             print(f"{r} {src['id']} {engine}", end=" ", flush=True)
-            row = run(device, cache, src, engine, args)
+            if args.apple_tv:
+                row = run_tv(device, BUNDLE, src, engine, args)
+            else:
+                row = run(device, cache, src, engine, args)
             row.update(id=src["id"], name=src["description"].split(" ·")[0],
                        format=src["kindHint"], engine=engine, round=r, watch=args.watch,
-                       timeout=args.timeout, gap=args.gap, tvOS=version, revision=build)
+                       timeout=args.timeout, gap=args.gap, tvOS=version, revision=row.pop("appRevision", None) or build, device=model)
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             f.flush()
             print(row["status"], row.get("pictureMs"), row.get("error", ""), flush=True)

@@ -10,9 +10,14 @@ for i in "${!sdks[@]}"; do
   sdk=${sdks[$i]}
   prefix="$PWD/.build/vendor/$sdk"
   grep -qw https "$prefix/configure.log" || { echo "Missing HTTPS for $sdk"; exit 1; }
-  xcrun --sdk "$sdk" clang -target "arm64-apple-${triples[$i]}" -O2 -Wall -Wextra -Werror \
-    -ISources/CFandir/include -I"$prefix/include" -c Sources/CFandir/Reader.c -o "$prefix/Reader.o"
-  xcrun libtool -static -o "$prefix/libCFandir.a" "$prefix/Reader.o" "$prefix"/lib/*.a
+  objects=()
+  for src in Sources/CFandir/*.c; do
+    obj="$prefix/$(basename "$src" .c).o"
+    objects+=("$obj")
+    xcrun --sdk "$sdk" clang -target "arm64-apple-${triples[$i]}" -O2 -Wall -Wextra -Werror \
+    -ISources/CFandir/include -I"$prefix/include" -c "$src" -o "$obj"
+  done
+  xcrun libtool -static -o "$prefix/libCFandir.a" "${objects[@]}" "$prefix"/lib/*.a
   args+=(-library "$prefix/libCFandir.a" -headers "$PWD/Sources/CFandir/include")
 done
 mkdir -p Vendor

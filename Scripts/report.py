@@ -37,10 +37,10 @@ def report(rows, day=""):
         runs[name][row["engine"]] = row
     if any(set(trials) != set(ENGINES) for trials in runs.values()):
         raise ValueError("Incomplete comparison. Expected all three engines for each input.")
-    settings = {(r["tvOS"], r["revision"], r["watch"], r["timeout"]) for r in rows}
+    settings = {(r.get("device", "simulator"), r["tvOS"], r["revision"], r["watch"], r["timeout"]) for r in rows}
     if len(settings) != 1:
         raise ValueError("Run settings differ. Generate separate reports.")
-    version, revision, watch, timeout = settings.pop()
+    device, version, revision, watch, timeout = settings.pop()
     def header(title):
         return "<thead><tr><th>" + title + "</th>" + "".join(
             f"<th>{e}</th>" for e in ENGINES.values()) + "</tr></thead>"
@@ -113,6 +113,10 @@ def report(rows, day=""):
                     body += f"<div>{title} {int(r[field]):,} ms</div>"
             if "hardware" in r:
                 body += "<div>Hardware decode " + ("yes" if r["hardware"] else "no") + "</div>"
+            if r.get("deinterlacing"):
+                body += "<div>Field deinterlacing active</div>"
+            if "rebuffers" in r:
+                body += f"<div>Rebuffers {int(r['rebuffers'])}</div>"
             body += "</details></td>"
         body += "</tr>"
     buttons = "".join(f'<option>{escape(key)}</option>' for key in groups)
@@ -132,7 +136,7 @@ select{{float:right;background:#203742;color:white;font:inherit;border:1px solid
 details div{{margin:5px 0}}tr:hover{{background:#172d36}}
 </style><main><header>FANDIRPLAYER &nbsp; / &nbsp; BENCHMARK LAB</header>
 <h1>Playback comparison</h1>
-<p>{escape(day) + " · " if day else ""}tvOS {escape(version)} simulator · Release · {len(first)} inputs · {len(rows)} trials · Player revision {escape(revision)}</p>
+<p>{escape(day) + " · " if day else ""}{escape(device)} · tvOS {escape(version)} · Release · {len(first)} inputs · {len(rows)} trials · Player revision {escape(revision)}</p>
 <h2>First attempt by format</h2>
 <p>Each input counts once per engine. Cells show successes out of attempts and the median first picture signal among successes.
 Compare timing on the same inputs below. The engines expose different signals.</p>
@@ -149,7 +153,7 @@ Success required two video updates and an advancing clock within {timeout:g} sec
 A gap of at least 1.5 seconds in either signal counts as a stall. A failed trial can still have shown a picture.</p>
 <p>The lab polls every 50 ms. FandirPlayer reports displayed buffers, AVPlayer reports video output buffers,
 and VLC reports a cumulative picture counter that can update in batches. This can delay VLC timing.
-AVPlayer buffers can arrive ahead of presentation. The lab checks muted video playback and clock progress. Audible sound, lip sync, real device speed and long sessions need separate tests.</p>
+AVPlayer buffers can arrive ahead of presentation. The lab checks muted video playback and clock progress. Audible sound, lip sync and long sessions need separate tests.</p>
 </main></html>"""
 
 

@@ -22,6 +22,8 @@ struct FPReader {
     int video, audio, kind, rate;
     bool draining;
     int64_t origin;
+    int64_t audio_anchor_us, audio_samples;
+    bool audio_anchored;
     char error[160];
 };
 
@@ -64,7 +66,7 @@ void fp_destroy(FPReader *r) {
     free(r);
 }
 
-int fp_open(FPReader *r, const char *source) {
+static int open_source(FPReader *r, const char *source, bool live) {
     if (!source || r->packet) return fail(r, AVERROR(EINVAL), "Invalid input");
     bool local = source[0] == '/';
     bool https = !strncmp(source, "https://", 8);
@@ -80,7 +82,11 @@ int fp_open(FPReader *r, const char *source) {
                 (https ? "https,tls,tcp" : "http,https,tls,tcp"), 0);
     av_dict_set(&options, "tls_verify", "1", 0);
     av_dict_set(&options, "rw_timeout", "10000000", 0);
-    av_dict_set(&options, "analyzeduration", "1500000", 0);
+    av_dict_set(&options, "analyzeduration", live ? "300000" : "1500000", 0);
+    if (live) {
+        av_dict_set(&options, "probesize", "524288", 0);
+        av_dict_set(&options, "fpsprobesize", "3", 0);
+    }
     int status = avformat_open_input(&r->format, source, NULL, &options);
     av_dict_free(&options);
     CHECK(status, "Open input");
@@ -116,6 +122,9 @@ int fp_open(FPReader *r, const char *source) {
     return 0;
 }
 
+int fp_open(FPReader *r, const char *source) { return open_source(r, source, false); }
+int fp_open_live(FPReader *r, const char *source) { return open_source(r, source, true); }
+
 static int64_t timestamp(FPReader *r, int stream, int64_t pts) {
     int64_t time = av_rescale_q(pts, r->format->streams[stream]->time_base, AV_TIME_BASE_Q);
     if (r->origin == AV_NOPTS_VALUE) r->origin = time;
@@ -124,9 +133,17 @@ static int64_t timestamp(FPReader *r, int stream, int64_t pts) {
 
 static int emit_audio(FPReader *r, FPSample *s) {
     AVFrame *frame = r->frame;
-    if (frame->pts == AV_NOPTS_VALUE || frame->sample_rate <= 0 ||
+    if (frame->sample_rate <= 0 ||
         frame->nb_samples <= 0 || frame->nb_samples > INT_MAX / 4)
         return fail(r, AVERROR_INVALIDDATA, "Invalid audio frame");
+    // MPEG-TS can pack several AAC frames behind one PES timestamp. Count
+    // samples from the last real anchor so rounding never accumulates.
+    if (frame->pts != AV_NOPTS_VALUE) {
+        r->audio_anchor_us = timestamp(r, r->audio, frame->pts);
+        r->audio_samples = 0;
+        r->audio_anchored = true;
+    }
+    if (!r->audio_anchored) return 0;
     if (!r->resampler) {
         AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
         r->rate = frame->sample_rate;
@@ -144,8 +161,10 @@ static int emit_audio(FPReader *r, FPSample *s) {
     output.linesize[0] = frame->nb_samples * 4;
     output.nb_samples = frame->nb_samples;
     CHECK(swr_convert_frame(r->resampler, &output, frame), "Convert stereo");
+    int64_t offset = av_rescale(r->audio_samples, AV_TIME_BASE, r->rate);
+    r->audio_samples += output.nb_samples;
     *s = (FPSample){ .kind = FP_PCM, .data = r->pcm, .size = output.nb_samples * 4,
-                     .sample_rate = r->rate, .pts_us = timestamp(r, r->audio, frame->pts),
+                     .sample_rate = r->rate, .pts_us = av_sat_add64(r->audio_anchor_us, offset),
                      .duration_us = av_rescale(output.nb_samples, AV_TIME_BASE, r->rate) };
     return 1;
 }
@@ -155,7 +174,11 @@ int fp_read(FPReader *r, FPSample *s) {
     while (!interrupted(r)) {
         if (r->decoder) {
             int rc = avcodec_receive_frame(r->decoder, r->frame);
-            if (rc == 0) return emit_audio(r, s);
+            if (rc == 0) {
+                int emitted = emit_audio(r, s);
+                if (emitted == 0) continue;
+                return emitted;
+            }
             if (rc == AVERROR_EOF) return 0;
             if (rc != AVERROR(EAGAIN)) return fail(r, rc, "Decode audio");
         }
@@ -175,7 +198,9 @@ int fp_read(FPReader *r, FPSample *s) {
             // Each mp4toannexb filter returns exactly one access unit per input.
             CHECK(av_bsf_send_packet(r->filter, p), "Submit video");
             CHECK(av_bsf_receive_packet(r->filter, p), "Convert video");
-            *s = (FPSample){ .kind = r->kind, .data = p->data, .size = p->size,
+            const AVCodecParameters *par = r->format->streams[r->video]->codecpar;
+            *s = (FPSample){ .interlaced = par->field_order > AV_FIELD_PROGRESSIVE,
+                             .reorder_depth = par->video_delay, .kind = r->kind, .data = p->data, .size = p->size,
                              .key_frame = !!(p->flags & AV_PKT_FLAG_KEY),
                              .pts_us = timestamp(r, r->video, p->pts),
                              .duration_us = av_rescale_q(p->duration, r->filter->time_base_out, AV_TIME_BASE_Q) };

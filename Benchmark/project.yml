@@ -1,0 +1,24 @@
+name: Benchmark
+packages:
+  FandirPlayer:
+    path: ..
+targets:
+  Benchmark:
+    platform: tvOS
+    deploymentTarget: "18.0"
+    type: application
+    sources: [Benchmark.swift]
+    dependencies:
+      - package: FandirPlayer
+      - framework: TVVLCKit.xcframework
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.fandir.player.benchmark
+        SWIFT_VERSION: "5.0"
+        ARCHS: arm64
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+        MARKETING_VERSION: 0.1.1
+        CURRENT_PROJECT_VERSION: 2
+    scheme: {}

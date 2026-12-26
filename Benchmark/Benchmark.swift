@@ -1,0 +1,210 @@
+import UIKit
+import AVFoundation
+import FandirPlayer
+import TVVLCKit
+
+enum Engine: String, Codable { case fandir, vlc, avplayer }
+struct Trial: Decodable {
+    let engine: Engine
+    let url: URL
+    let timeout: Double
+    let watch: Double
+}
+
+struct Result: Encodable {
+    var status = "timeout"
+    var pictureMs: Int?
+    var motionMs: Int?
+    var clockMs: Int?
+    var longestVideoGapMs = 0
+    var longestClockGapMs = 0
+    var updates = 0
+    var observedMs = 0
+    var hardware: Bool?
+    var error: String?
+}
+
+@main
+final class App: UIResponder, UIApplicationDelegate {
+    func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: nil, sessionRole: session.role)
+        config.delegateClass = Scene.self
+        return config
+    }
+}
+
+final class Scene: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let scene = scene as? UIWindowScene else { return }
+        let w = UIWindow(windowScene: scene)
+        w.rootViewController = Bench()
+        w.makeKeyAndVisible()
+        window = w
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+}
+
+final class Bench: UIViewController {
+    private var started = false
+    private var fandir: FandirPlayer?
+    private var av: AVPlayer?
+    private var output: AVPlayerItemVideoOutput?
+    private var vlc: VLCMediaPlayer?
+    private var previous: CVPixelBuffer?
+    private var pictures = 0
+    private let titleLabel = UILabel()
+    private let surface = UIView()
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        guard !started else { return }
+        started = true
+        view.backgroundColor = .black
+        surface.frame = view.bounds
+        view.addSubview(surface)
+        titleLabel.frame = CGRect(x: 70, y: 45, width: 1250, height: 66)
+        titleLabel.textColor = .white
+        titleLabel.backgroundColor = .black.withAlphaComponent(0.7)
+        titleLabel.font = .monospacedSystemFont(ofSize: 28, weight: .medium)
+        view.addSubview(titleLabel)
+        Task { await run() }
+    }
+
+    private func run() async {
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let input = cache.appendingPathComponent("trial.json")
+        guard let data = try? Data(contentsOf: input),
+              let trial = try? JSONDecoder().decode(Trial.self, from: data) else {
+            titleLabel.text = "Run Scripts/benchmark.py to supply a trial."
+            return
+        }
+        try? FileManager.default.removeItem(at: input)
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        let result = await measure(trial)
+        // The host terminates the isolated process before starting the next trial.
+        titleLabel.text = "  \(trial.engine.rawValue)   •   \(result.status)"
+        let file = cache.appendingPathComponent("result.json")
+        try? JSONEncoder().encode(result).write(to: file, options: .atomic)
+        av?.pause()
+        fandir?.stop()
+        vlc?.stop()
+    }
+
+    private func load(_ trial: Trial) {
+        switch trial.engine {
+        case .fandir:
+            let p = FandirPlayer(muted: true)
+            p.displayLayer.frame = surface.bounds
+            surface.layer.addSublayer(p.displayLayer)
+            fandir = p
+            p.start(trial.url)
+        case .avplayer:
+            let item = AVPlayerItem(url: trial.url)
+            let tap = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+            item.add(tap)
+            output = tap
+            let p = AVPlayer(playerItem: item)
+            p.isMuted = true
+            let layer = AVPlayerLayer(player: p)
+            layer.frame = surface.bounds
+            surface.layer.addSublayer(layer)
+            av = p
+            p.play()
+        case .vlc:
+            let p = VLCMediaPlayer()
+            vlc = p
+            p.drawable = surface
+            let m = VLCMedia(url: trial.url)
+            m.addOption(":network-caching=2000")
+            p.media = m
+            p.audio?.isMuted = true
+            p.play()
+        }
+    }
+
+    // Distinct buffers avoid counting a frozen picture as playing. Keep the last
+    // image alive so its address cannot be recycled between observations.
+    private func sample() -> (picture: Bool, time: Double?, error: String?) {
+        var image: CVPixelBuffer?
+        var time: Double?
+        if let p = fandir {
+            if case .failed(let reason) = p.state {
+                let allowed = ["Open input", "Read stream information", "Find video", "Expected H.264 or HEVC",
+                               "Unsupported audio", "Decode audio", "Invalid audio frame", "Start decoder",
+                               "Missing video parameter sets", "Video format changed", "Decode picture",
+                               "Video output", "Read stream", "No decodable video frames"]
+                return (false, nil, allowed.first { reason.hasPrefix($0) } ?? "playback failure")
+            }
+            image = p.displayLayer.sampleBufferRenderer.displayedPixelBuffer()
+            time = p.position
+        } else if let p = av, let item = p.currentItem, let output {
+            if item.status == .failed || p.status == .failed {
+                return (false, nil, "AV error \((item.error as NSError?)?.code ?? 0)")
+            }
+            let t = item.currentTime()
+            if t.isNumeric && output.hasNewPixelBuffer(forItemTime: t) {
+                image = output.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil)
+            }
+            time = t.seconds
+        } else if let p = vlc {
+            if p.state == .error { return (false, nil, "VLC error") }
+            let count = Int(p.media?.statistics.displayedPictures ?? 0)
+            let changed = count > pictures
+            pictures = count
+            let ms = p.time.intValue
+            return (changed, ms >= 0 ? Double(ms) / 1000 : nil, nil)
+        }
+        let changed = image != nil && previous !== image
+        if let image { previous = image }
+        return (changed, time, nil)
+    }
+
+    private func measure(_ trial: Trial) async -> Result {
+        var result = Result()
+        let start = CACurrentMediaTime()
+        load(trial)
+        var lastPicture: Int?
+        var lastClock: Int?
+        var lastTime: Double?
+        var confirmed: Int?
+        while true {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            let s = sample()
+            let ms = Int((CACurrentMediaTime() - start) * 1000)
+            result.observedMs = ms
+            if let error = s.error {
+                result.status = "failed"
+                result.error = error
+                break
+            }
+            if let prev = lastPicture { result.longestVideoGapMs = max(result.longestVideoGapMs, ms - prev) }
+            if let prev = lastClock { result.longestClockGapMs = max(result.longestClockGapMs, ms - prev) }
+            if s.picture {
+                result.updates += 1
+                lastPicture = ms
+                if result.pictureMs == nil { result.pictureMs = ms }
+                if result.updates == 2 { result.motionMs = ms }
+            }
+            if let t = s.time, t.isFinite && t >= 0 {
+                if let prev = lastTime, t > prev + 0.001 {
+                    lastClock = ms
+                    if result.clockMs == nil { result.clockMs = ms }
+                }
+                lastTime = t
+            }
+            titleLabel.text = "  Fandir Benchmark   /   \(trial.engine.rawValue)   •   \(ms) ms   •   \(result.updates) video updates"
+            if confirmed == nil {
+                if ms >= Int(trial.timeout * 1000) { break }
+                if result.motionMs != nil && result.clockMs != nil { confirmed = ms }
+            }
+            if let confirmed, ms - confirmed >= Int(trial.watch * 1000) {
+                result.status = max(result.longestVideoGapMs, result.longestClockGapMs) >= 1500 ? "stalled" : "played"
+                break
+            }
+        }
+        if let p = fandir, result.pictureMs != nil { result.hardware = p.hardwareDecoding }
+        return result
+    }
+}

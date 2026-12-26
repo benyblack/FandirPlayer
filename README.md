@@ -69,3 +69,7 @@ adb shell 'cd /data/local/tmp/fandir-player && LD_LIBRARY_PATH=. ./reader-test "
 - Streams need usable timestamps and a stable format. Video reordering holds up to six decoded frames. Long-running live streams, discontinuities, HDR, high bitrates, real providers and physical devices still need qualification.
 - Seeking, track switching, subtitles, adaptive buffering, reconnect and audio recovery are outside this first implementation. No HLS demuxer is included.
 - Keep this build local for development. Before distribution, review the exact FFmpeg configuration, corresponding source, notices and relinking materials for the static builds. The source and license files are in `.build/vendor/ffmpeg-8.1.4/` after bootstrap. No release packaging is included.
+
+## Benchmark Lab
+
+The [tvOS Benchmark Lab](Benchmark/README.md) runs FandirPlayer, TVVLCKit and AVPlayer against identical IPTV URLs or Emby originals. It produces per-trial JSON Lines and an offline HTML comparison. VLC is linked only to the separate benchmark app.

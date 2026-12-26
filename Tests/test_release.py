@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +50,43 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((archive.parent / f"ffmpeg-{version}").exists())
             self.assertIn(b"shasum", result.stderr)
+
+    def test_release_publication_gate(self):
+        # Exercise the actual shell step offline. No credentials or real gh
+        # executable are passed to this process.
+        workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
+        body = textwrap.dedent(workflow.split("  publish:\n", 1)[1].split("run: |\n", 1)[1])
+        stub = self.root / "gh"
+        stub.write_text("""#!/bin/sh
+case "$1" in
+    api) echo "$TEST_REMOTE_SHA" ;;
+    release) echo "$@" > attempt ;;
+    *) exit 99 ;;
+esac
+""")
+        stub.chmod(0o755)
+        revision = "a" * 40
+        kit = self.root / f"FandirPlayer-{revision[:12]}.tar.gz"
+        attempt = self.root / "attempt"
+        for tag, remote, tampered, expected in (
+                ("v1.2.3", revision, False, True),
+                ("v1.2.3", "b" * 40, False, False),
+                ("v1.2.3", revision, True, False),
+                ("v1.2.3-rc", revision, False, False)):
+            with self.subTest(tag=tag, remote=remote, tampered=tampered):
+                kit.write_bytes(b"kit")
+                release.checksum_file(self.root, [kit], "SHA256SUMS")
+                if tampered:
+                    kit.write_bytes(b"changed")
+                env = dict(PATH=f"{self.root}:/usr/bin:/bin:/sbin", TEST_REMOTE_SHA=remote,
+                           GITHUB_REPOSITORY="example/testing", GITHUB_SHA=revision, GITHUB_REF_NAME=tag)
+                result = subprocess.run(["/bin/bash", "-c", body], cwd=self.root, env=env, capture_output=True)
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
+                self.assertEqual(attempt.exists(), expected)
+                if expected:
+                    self.assertIn(f"release create {tag} {kit.name} SHA256SUMS", attempt.read_text())
+                    self.assertIn("--verify-tag", attempt.read_text())
+                    attempt.unlink()
 
     @patch("Scripts.release.run")
     def test_each_target_must_use_the_replacement(self, run):

@@ -29,7 +29,7 @@ Scripts/benchmark.py ../MyPTV/Local/stream-lab-sources.json --apple-tv "$APPLE_T
 
 Pass `--apple-tv "$APPLE_TV"` on each physical run, including Emby. The build script uses the environment variable to choose a signing destination. The runner defaults to the simulator when its flag is absent. Unset `APPLE_TV` before rebuilding for a simulator. The app embeds its player revision at build time. Keep reports for each revision and device model separate.
 
-To test buffering, provide this Mac’s private LAN IPv4 address on a network reachable by the TV. The temporary server exposes only the generated H.264 and AAC fixture. The short gap should be absorbed without a hold. The four-second gap must produce one hold, followed by both video and clock progress. The long gap counts as a stall in the normal report even when recovery succeeds.
+To test buffering, provide this Mac’s private LAN IPv4 address on a network reachable by the TV. The temporary server exposes only the generated H.264 and AAC fixture. The short gap should be absorbed without a hold. The four-second gap must produce one hold, followed by both video and clock progress. The long gap counts as a stall in the normal report even when recovery succeeds. This test sets `verifyMotion` on the generated pattern. The app samples a 32 × 18 grid from the displayed image and requires the pixels to stop changing during the long hold and start changing again afterward. The grid stays in memory on the device. Only timing and counts are reported. This check is optional for other FandirPlayer inputs because a still scene can be intentional.
 
 ```sh
 Scripts/check-buffering.py --apple-tv "$APPLE_TV" --host "$MAC_LAN_IP"

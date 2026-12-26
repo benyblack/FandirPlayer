@@ -26,7 +26,7 @@ def main():
     for gap in (1, GAP):
         with tempfile.TemporaryDirectory() as d, interrupted_stream(str(args.host), gap) as url:
             suite = Path(d) / "control.json"
-            suite.write_text(json.dumps([dict(id=f"gap-{gap}s", description="Interrupted TS", isLive=True,
+            suite.write_text(json.dumps([dict(id=f"gap-{gap}s", description="Interrupted TS", isLive=True, verifyMotion=True,
                                               kindHint="mpegTransportStream", url=url)]))
             log = subprocess.check_output([sys.executable, root / "Scripts/benchmark.py", suite,
                                            "--apple-tv", args.apple_tv, "--fandir-only"], text=True)

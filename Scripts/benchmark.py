@@ -36,7 +36,7 @@ def run(device, cache, source, engine, args):
     result.unlink(missing_ok=True)
     try:
         temp.write_text(json.dumps(dict(engine=engine, url=source["url"], live=source.get("isLive", False),
-                                        timeout=args.timeout, watch=args.watch)))
+                                        verifyMotion=source.get("verifyMotion", False), timeout=args.timeout, watch=args.watch)))
         temp.replace(request)
         sim("launch", "--terminate-running-process", device, BUNDLE)
         until = time.monotonic() + args.timeout + args.watch + 6

@@ -54,12 +54,15 @@ def check(row, gap):
     # Confirm that startup preceded the gap, then require *both* signals to
     # keep moving until the end of observation. A long forced hold is a stall
     # by the normal measurement rule even when the player fully recovers.
+    if row.get("pixelCheck") is not True:
+        raise ValueError("Install a benchmark build supporting the moving-pattern probe")
     if row.get("motionMs", 10000) >= 1000 or row.get("clockMs", 10000) >= 1000:
         raise ValueError("Playback did not start promptly")
     if min(row.get("lastVideoMs", 0), row.get("lastClockMs", 0)) < row["observedMs"] - 300:
         raise ValueError("Missing video or clock progress after delivery resumed")
     if gap == GAP:
-        if row.get("rebuffers") != 1 or row["status"] != "stalled" or row["longestClockGapMs"] < 1500:
+        if row.get("rebuffers") != 1 or row["status"] != "stalled" or min(
+                row["longestClockGapMs"], row["longestVideoGapMs"]) < 1500:
             raise ValueError("Expected one clock hold through the long interruption")
     elif row.get("rebuffers") != 0 or row["status"] != "played":
         raise ValueError("Short interruption exhausted the buffer")

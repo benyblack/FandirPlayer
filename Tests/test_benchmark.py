@@ -21,13 +21,13 @@ class BenchTests(unittest.TestCase):
             decode_result(b"noise " + message)
 
     def test_outage_requires_recovery(self):
-        row = dict(status="stalled", motionMs=200, clockMs=150, observedMs=5200,
+        row = dict(status="stalled", pixelCheck=True, longestVideoGapMs=2100, motionMs=200, clockMs=150, observedMs=5200,
                    lastVideoMs=5160, lastClockMs=5190, longestClockGapMs=2100, rebuffers=1)
         check(row, 4)
-        for key in ["lastVideoMs", "lastClockMs", "rebuffers", "longestClockGapMs"]:
+        for key in ["lastVideoMs", "lastClockMs", "rebuffers", "longestClockGapMs", "longestVideoGapMs", "pixelCheck"]:
             with self.assertRaises(ValueError):
                 check(dict(row, **{key: 0}), 4)
-        check(dict(row, status="played", rebuffers=0, longestClockGapMs=50), 1)
+        check(dict(row, status="played", rebuffers=0, longestClockGapMs=50, longestVideoGapMs=50), 1)
         with self.assertRaises(ValueError):
             check(row, 1)
 

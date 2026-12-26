@@ -10,11 +10,13 @@ struct Trial: Decodable {
     let timeout: Double
     let watch: Double
     let live: Bool?
+    let verifyMotion: Bool?
 }
 
 struct Result: Encodable {
     var status = "timeout"
     var appRevision = Bundle.main.object(forInfoDictionaryKey: "FPRevision") as? String
+    var pixelCheck: Bool?
     var pictureMs: Int?
     var motionMs: Int?
     var clockMs: Int?
@@ -136,9 +138,41 @@ final class Bench: UIViewController {
         }
     }
 
-    // Distinct buffers avoid counting a frozen picture as playing. Keep the last
-    // image alive so its address cannot be recycled between observations.
-    private func sample() -> (picture: Bool, time: Double?, error: String?) {
+    // tvOS may return a new CVPixelBuffer wrapper for a paused image.
+    // Use sampled pixel changes for moving test patterns. This is deliberately
+    // opt-in because a legitimate still scene can also have identical pixels.
+    // No image or sample values leave this process.
+    private var lastPattern: [UInt8]?
+    private func contentChanged(_ image: CVPixelBuffer) -> Bool {
+        guard CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        let planar = CVPixelBufferIsPlanar(image)
+        let base = planar ? CVPixelBufferGetBaseAddressOfPlane(image, 0) : CVPixelBufferGetBaseAddress(image)
+        let pitch = planar ? CVPixelBufferGetBytesPerRowOfPlane(image, 0) : CVPixelBufferGetBytesPerRow(image)
+        let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
+        let pixelBytes: Int
+        switch CVPixelBufferGetPixelFormatType(image) {
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+             kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: pixelBytes = 2
+        case kCVPixelFormatType_32BGRA: pixelBytes = 4
+        default: pixelBytes = 1
+        }
+        guard let base, pitch >= width * pixelBytes, width > 0, height > 0 else { return false }
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        var pattern = [UInt8]()
+        pattern.reserveCapacity(32 * 18)
+        for y in 0..<18 {
+            let start = (2 * y + 1) * height / 36 * pitch
+            for x in 0..<32 {
+                let column = (2 * x + 1) * width / 64
+                pattern.append(bytes[start + column * pixelBytes + (pixelBytes > 1 ? 1 : 0)])
+            }
+        }
+        defer { lastPattern = pattern }
+        return lastPattern != pattern
+    }
+
+    private func sample(verifyMotion: Bool) -> (picture: Bool, time: Double?, error: String?) {
         var image: CVPixelBuffer?
         var time: Double?
         if let p = fandir {
@@ -170,13 +204,23 @@ final class Bench: UIViewController {
             let ms = p.time.intValue
             return (changed, ms >= 0 ? Double(ms) / 1000 : nil, nil)
         }
-        let changed = image != nil && previous !== image
-        if let image { previous = image }
+        guard let image else { return (false, time, nil) }
+        if verifyMotion { return (contentChanged(image), time, nil) }
+        let changed: Bool
+        if let previous, let old = CVPixelBufferGetIOSurface(previous),
+           let current = CVPixelBufferGetIOSurface(image) {
+            changed = old.toOpaque() != current.toOpaque()
+        } else {
+            changed = previous !== image
+        }
+        previous = image
         return (changed, time, nil)
     }
 
     private func measure(_ trial: Trial) async -> Result {
         var result = Result()
+        let verifyMotion = trial.verifyMotion == true && trial.engine == .fandir
+        if verifyMotion { result.pixelCheck = true }
         let start = CACurrentMediaTime()
         load(trial)
         var lastPicture: Int?
@@ -185,7 +229,7 @@ final class Bench: UIViewController {
         var confirmed: Int?
         while true {
             try? await Task.sleep(nanoseconds: 50_000_000)
-            let s = sample()
+            let s = sample(verifyMotion: verifyMotion)
             let ms = Int((CACurrentMediaTime() - start) * 1000)
             result.observedMs = ms
             if let error = s.error {

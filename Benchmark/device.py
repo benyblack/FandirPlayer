@@ -36,7 +36,7 @@ def run_tv(device, bundle, source, engine, args):
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / "trial.json"
         path.write_text(json.dumps(dict(engine=engine, url=source["url"], live=source.get("isLive", False),
-                                        timeout=args.timeout, watch=args.watch)))
+                                        verifyMotion=source.get("verifyMotion", False), timeout=args.timeout, watch=args.watch)))
         ctl("device", "copy", "to", "--device", device, "--source", str(path),
             "--domain-type", "appDataContainer", "--domain-identifier", bundle,
             "--destination", "tmp/trial.json")

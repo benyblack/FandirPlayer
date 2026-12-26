@@ -1,6 +1,6 @@
 # FandirPlayer Benchmark Lab
 
-Compare three engines on an Apple Silicon Mac with an installed tvOS simulator runtime. The runner builds a standalone Release app, launches a fresh process for every trial and connects to one URL at a time. It does not change the Fandir app or its engine preferences.
+Compare three engines on a physical Apple TV or in a tvOS simulator from an Apple Silicon Mac. The runner builds a standalone Release app, launches a fresh process for every trial and connects to one URL at a time. It does not change the Fandir app or its engine preferences.
 
 ## Setup
 
@@ -14,12 +14,39 @@ python3 -m unittest discover -s Tests -p 'test_*.py'
 
 The check generates local H.264 and AAC streams, serves them over loopback and checks that every engine can produce moving video and an advancing clock on a supported format. It creates a dedicated simulator and stores its ID under `.build/benchmark/device`. Pass `--device SIMULATOR_UDID` to the benchmark runner to use another tvOS simulator.
 
+## Physical Apple TV
+
+Pair the TV in Xcode and choose the physical identifier from `xcrun devicectl list devices`. Use a signing team authorized for development. Build and install the isolated benchmark app once per revision. Increment the version and build in `Benchmark/project.yml` for a new deployment.
+
+```sh
+export APPLE_TV='device-id' DEVELOPMENT_TEAM='team-id'
+Scripts/build-benchmark.sh
+xcrun devicectl device install app --device "$APPLE_TV" \
+  .build/benchmark/dd/Build/Products/Release-appletvos/Benchmark.app
+Scripts/benchmark.py ../MyPTV/Local/stream-lab-sources.json --apple-tv "$APPLE_TV" \
+  --ids L01-TS L04-TS L07-TS --rounds 3
+```
+
+Pass `--apple-tv "$APPLE_TV"` on each physical run, including Emby. The build script uses the environment variable to choose a signing destination. The runner defaults to the simulator when its flag is absent. Unset `APPLE_TV` before rebuilding for a simulator. The app embeds its player revision at build time. Keep reports for each revision and device model separate.
+
+To test buffering, provide this Mac’s private LAN IPv4 address on a network reachable by the TV. The temporary server exposes only the generated H.264 and AAC fixture. The short gap should be absorbed without a hold. The four-second gap must produce one hold, followed by both video and clock progress. The long gap counts as a stall in the normal report even when recovery succeeds.
+
+```sh
+Scripts/check-buffering.py --apple-tv "$APPLE_TV" --host "$MAC_LAN_IP"
+```
+
+The runner uploads each private request to the app’s temporary directory via devicectl. It captures the app’s console in memory and accepts a single encoded result. A transport failure stops the run and preserves completed trials. Do not count it as a player failure. Remove the isolated app after the session to clear any remaining private inputs or caches.
+
+```sh
+xcrun devicectl device uninstall app --device "$APPLE_TV" dev.fandir.player.benchmark
+```
+
 ## Live TV
 
 The runner accepts the MyPTV Stream Lab source array. Use private files with safe display labels. Source IDs must be unique. For example, a single source can be described like this.
 
 ```json
-[{"id":"news-ts","description":"Example news","kindHint":"mpegTransportStream","url":"https://example.invalid/news.ts"}]
+[{"id":"news-ts","description":"Example news","kindHint":"mpegTransportStream","isLive":true,"url":"https://example.invalid/news.ts"}]
 ```
 
 ```sh
@@ -27,7 +54,7 @@ Scripts/benchmark.py ../MyPTV/Local/stream-lab-sources.json \
   --ids L01-TS L04-TS L07-TS L12-TS L01-HLS L07-HLS --gap 4
 ```
 
-The lab opens each address directly. The TS and HLS variants of a channel are separate inputs. There is no automatic engine fallback. The four-second default gap gives single-connection providers time to release the previous session.
+Set `isLive` to true for live sources so FandirPlayer uses its live pipeline. Omitting it selects the on-demand pipeline. The lab opens each address directly. The TS and HLS variants of a channel are separate inputs. There is no automatic engine fallback. The four-second default gap gives single-connection providers time to release the previous session.
 
 ## Emby
 
@@ -51,6 +78,8 @@ mkdir -p Reports
 Scripts/report.py .build/benchmark/RUN1.jsonl .build/benchmark/RUN2.jsonl -o Reports/comparison.html
 open Reports/comparison.html
 ```
+
+On an earlier build, add `--fandir-only` to capture a baseline. To compare it to a new three-engine run, add `--baseline previous.jsonl` to the report command. Each baseline record needs the same input ID, label, format, round, device model, tvOS version and trial settings. Keep the underlying URLs stable. The report can also take `--controls short.jsonl long.jsonl` from the buffering test on the current build.
 
 Use the format filter and expand individual results for timings. A trial starts immediately before creating the player. App launch, Emby lookup and UI setup are excluded. The process is fresh, but network, server and OS caches may be warm. The engine order rotates across inputs and rounds. To continue a run with the same ordering, keep the same input sequence and pass `--first-round 2 --rounds 2` for rounds two and three. If you rerun a contiguous subset, set `--order-offset` to the zero-based start index in the original sequence. The first-attempt table counts each input once and matched timing includes all rounds.
 

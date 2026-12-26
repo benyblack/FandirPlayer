@@ -58,6 +58,37 @@ class BenchTests(unittest.TestCase):
         data[-1]["status"] = "timeout"
         self.assertIn("1/2 · 100 ms", report(data))
 
+    def test_build_comparison_matches_successful_pairs_and_environment(self):
+        rows = [dict(id="abc", name="News", format="mpegTransportStream", engine=e,
+                     status="played", round=n, revision="a", tvOS="27", device="TV",
+                     watch=5, timeout=10, gap=4, pictureMs=n * 100, motionMs=300, clockMs=350)
+                for e in ENGINES for n in (1, 2)]
+        base = [dict(rows[0], revision="b", status="failed"),
+                dict(rows[1], revision="b", pictureMs=400)]
+        html = report(rows, baseline=base)
+        self.assertIn("400 → 200 ms", html)
+        self.assertIn("-50.0% · 1 shared", html)
+        for override in [dict(device="simulator"), dict(tvOS="26"), dict(timeout=20),
+                         dict(gap=1), dict(round=3), dict(engine="vlc"), dict(name="Other")]:
+            with self.assertRaises(ValueError):
+                report(rows, baseline=[dict(base[0], **override)])
+        with self.assertRaises(ValueError):
+            report(rows, baseline=base + base)
+        for override in [dict(device="simulator"), dict(revision="other")]:
+            with self.assertRaises(ValueError):
+                report([dict(rows[0], **override)] + rows[1:])
+
+    def test_controls_cannot_be_mixed_across_builds(self):
+        data = [dict(id="abc", name="News", format="hls", engine=e, status="timeout",
+                     round=1, revision="a", tvOS="27", watch=5, timeout=10) for e in ENGINES]
+        controls = [dict(data[0], id=f"gap-{seconds}s", lastClockMs=5000, lastVideoMs=5000,
+                         observedMs=5050, rebuffers=n, longestClockGapMs=50 + 2000 * n)
+                    for n, seconds in enumerate((1, 4))]
+        self.assertIn("2,050 ms", report(data, controls=controls))
+        controls[1]["revision"] = "b"
+        with self.assertRaises(ValueError):
+            report(data, controls=controls)
+
     def test_only_successes_used_for_timing(self):
         self.assertEqual(summarize([dict(status="failed", pictureMs=100),
                                     dict(status="played", pictureMs=300),

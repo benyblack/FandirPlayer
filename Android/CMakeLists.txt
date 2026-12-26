@@ -5,7 +5,16 @@ if(NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a")
 endif()
 set(core "${CMAKE_CURRENT_LIST_DIR}/../Sources/CFandir")
 set(ff "${CMAKE_CURRENT_LIST_DIR}/../.build/vendor/android")
-add_library(fandir SHARED "${core}/Reader.c" "${core}/Fields.c")
+option(FANDIR_RELINK "Use the supplied C adapter objects" OFF)
+if(FANDIR_RELINK)
+    set(objects "${CMAKE_CURRENT_LIST_DIR}/../Relink/android")
+    add_library(fandir SHARED "${objects}/Reader.c.o" "${objects}/Fields.c.o")
+    set_target_properties(fandir PROPERTIES LINKER_LANGUAGE C)
+else()
+    add_library(fandir SHARED "${core}/Reader.c" "${core}/Fields.c")
+    # Keep workstation paths out of distributed objects and the shared library.
+    target_compile_options(fandir PRIVATE $<$<CONFIG:Release>:-g0>)
+endif()
 # Also guard direct CMake builds that reuse an existing FFmpeg installation.
 find_program(HOST_PYTHON NAMES python3 REQUIRED NO_CMAKE_FIND_ROOT_PATH)
 add_custom_target(check_ffmpeg_license

@@ -30,6 +30,16 @@ For a fresh checkout, use `Scripts/build-apple.sh` or `Scripts/build-android.sh`
 
 The checks inspect FFmpeg metadata. They cannot establish source provenance, inspect every downstream binary, assess patent rights or prove distribution compliance. A prebuilt XCFramework used directly by Swift Package Manager bypasses the build scripts. Verify the origin and license materials of any such artifact separately.
 
+## Library release pipeline
+
+From a clean Git checkout on an Apple Silicon Mac with the [required toolchains](../RELINK.md#prepare-and-edit-ffmpeg), run `Scripts/release.py`. It builds the committed revision in a new temporary directory. A local FFmpeg source archive may be reused after digest verification. Previous source trees, object files, generated frameworks, signing data and local benchmark settings are excluded.
+
+The [release workflow](../.github/workflows/release.yml) runs the Python tests and the same release command. A manual run produces a downloadable Actions artifact without publishing anything. A push of a stable version tag such as `v1.2.3` runs the checks and creates a GitHub Release with the complete tarball and its checksum. Only the publish job has write access. It checks the remote tag and the tarball digest again. It does not replace existing releases. Review the intended revision before tagging.
+
+The package is tested after extraction. The verifier checks the inner checksums, builds the Swift player, links a native test consumer and changes a known diagnostic string in a disposable copy of FFmpeg. It disables recompilation of the adapter sources, relinks both targets from the distributed objects and checks that every library contains the modified diagnostic. The original source and shipped binaries stay unchanged.
+
+Local outputs are under `.build/releases/<full-commit>/`. Distribute the complete kit and its adjacent checksum together. Keep release assets available for the applicable period. The GitHub-generated repository archive and expiring Actions artifacts alone are insufficient for this handoff. See [recipient instructions](../RELINK.md) for unpacking and rebuilding.
+
 ## Before distributing binaries
 
 For each release of a library, application or benchmark that incorporates FFmpeg, record the responsible reviewer and complete the following steps.
@@ -41,4 +51,4 @@ For each release of a library, application or benchmark that incorporates FFmpeg
 5. **Review distribution terms.** Check the app EULA, signing, packaging and store restrictions against the chosen method. Preserve the user's ability to modify the work for personal use and reverse engineer it to debug those modifications as required by section 6. Review codec patent licensing separately for the intended products and markets.
 6. **Verify the handoff.** Confirm recipients can obtain the correct materials and reproduce the relink for their version. Keep the package and instructions available for the period required by the distribution method.
 
-The current development scripts do not generate a complete commercial distribution or relinking kit. Use the [FFmpeg licensing checklist](https://ffmpeg.org/legal.html) and the license texts alongside a review of the actual release.
+The kit covers the player libraries. A commercial app distributor still needs to address the final link, store conditions and any additional app-specific inputs. Use the [FFmpeg licensing checklist](https://ffmpeg.org/legal.html) and the license texts alongside a review of the actual release.

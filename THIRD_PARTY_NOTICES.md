@@ -1,6 +1,6 @@
 # Third-party notices
 
-The [Apache License 2.0](LICENSE) covers the original FandirPlayer code. External components retain their own licenses. This inventory describes the source repository and its development builds. A distributor must assemble notices and materials for the actual binaries it ships.
+The [Apache License 2.0](LICENSE) covers the original FandirPlayer code. External components retain their own licenses. This inventory describes the source repository and its player builds. A distributor must assemble notices and materials for the actual binaries it ships.
 
 ## FFmpeg 8.1.4
 
@@ -11,7 +11,7 @@ FandirPlayer uses libraries from the [FFmpeg project](https://ffmpeg.org/), copy
 - The linked libraries are `libavcodec`, `libavfilter`, `libavformat`, `libavutil` and `libswresample`. The project currently applies no FFmpeg source patches.
 - The upstream archive includes `LICENSE.md`, `COPYING.LGPLv2.1`, contributor credits and per-file notices. Preserve applicable notices when redistributing source or binaries.
 
-The build downloads FFmpeg separately. The repository does not include prebuilt FFmpeg libraries. See the [distribution checklist](docs/licensing.md#before-distributing-binaries) for source and relinking materials.
+A source checkout downloads FFmpeg separately. Each [release kit](RELINK.md) includes the exact source archive alongside the libraries and relinking materials. See the [distribution checklist](docs/licensing.md#before-distributing-binaries) for source and relinking materials.
 
 ## Platform libraries
 

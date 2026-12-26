@@ -84,6 +84,10 @@ adb shell 'cd /data/local/tmp/fandir-player && LD_LIBRARY_PATH=. ./reader-test "
 
 The [tvOS Benchmark Lab](Benchmark/README.md) runs FandirPlayer, TVVLCKit and AVPlayer against identical IPTV URLs or Emby originals. It produces per-trial JSON Lines and an offline HTML comparison. VLC is linked only to the separate benchmark app.
 
+## Release kits
+
+Each [library release](https://github.com/benyblack/FandirPlayer/releases) includes one verified archive containing the Apple XCFramework, Android TV native library, matching FFmpeg source, adapter objects, build recipes and notices. Use the named kit and its checksum for [offline relinking](RELINK.md). Maintainers can run `Scripts/release.py` from a clean checkout or use the [release workflow](docs/licensing.md#library-release-pipeline).
+
 ## License and contributions
 
 Copyright 2026 FandirPlayer contributors. The original FandirPlayer code is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).

@@ -1,0 +1,55 @@
+name: FandirPlayer release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s Tests -p 'test_*.py'
+      - name: Build, unpack and relink against modified FFmpeg
+        env:
+          JOBS: 4
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          export CMAKE="$ANDROID_HOME/cmake/3.31.5/bin/cmake"
+          Scripts/release.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-kit
+          path: .build/releases/${{ github.sha }}/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-kit
+      - name: Publish only the verified tag and complete kit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          kit="FandirPlayer-${GITHUB_SHA:0:12}.tar.gz"
+          sha256sum "$kit" | cmp - SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "$kit" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "FandirPlayer $GITHUB_REF_NAME" \
+            --notes "Download $kit for Apple and Android TV libraries, matching FFmpeg source under LGPL 2.1 or later, notices and relinking materials. Start with RELINK.md inside the kit. GitHub's automatic source archives contain only the repository."

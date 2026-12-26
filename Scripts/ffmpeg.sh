@@ -5,19 +5,33 @@ cd "$(dirname "$0")/.."
 base="$PWD/.build/vendor"
 check="$PWD/Scripts/check_ffmpeg_license.py"
 version=8.1.4
+digest=8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
 src="$base/ffmpeg-$version"
+relink=false
+case "${1:-}" in
+  --source-info) echo "$version $digest"; exit 0 ;;
+  --prepare|--relink)
+    # Recipient builds must use the source in the kit, even without a network.
+    src="$PWD/FFmpeg/ffmpeg-$version"
+    relink=true
+    shift ;;
+esac
 mkdir -p "$base"
 if [[ ! -x "$src/configure" ]]; then
-  curl -fsSL "https://ffmpeg.org/releases/ffmpeg-$version.tar.xz" -o "$src.tar.xz"
-  echo "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac  $src.tar.xz" | shasum -a 256 -c -
-  tar xf "$src.tar.xz" -C "$base"
+  if ! $relink && [[ ! -f "$src.tar.xz" ]]; then
+    curl -fsSL "https://ffmpeg.org/releases/ffmpeg-$version.tar.xz" -o "$src.tar.xz"
+  fi
+  echo "$digest  $src.tar.xz" | shasum -a 256 -c -
+  [[ ! -e "$src" ]] || { echo "Refusing to overwrite an existing source directory"; exit 1; }
+  tar xf "$src.tar.xz" -C "$(dirname "$src")"
 fi
 for sdk in "$@"; do
   out="$base/$sdk"
-  if [[ -f "$out/complete" ]] && [[ "$out/complete" -nt "$0" ]]; then
+  if ! $relink && [[ -f "$out/complete" ]] && [[ "$out/complete" -nt "$0" ]]; then
     "$check" "$out"
     continue
   fi
+  rm -f "$out/complete"
   mkdir -p "$out/obj"
   (
     cd "$out/obj"
@@ -48,6 +62,6 @@ for sdk in "$@"; do
     "$check" --configured-only "$out"
     make -j"${JOBS:-10}" install > "$out/build.log" 2>&1 || { tail -40 "$out/build.log"; exit 1; }
     "$check" "$out"
-    touch "$out/complete"
+    if ! $relink; then touch "$out/complete"; fi
   )
 done

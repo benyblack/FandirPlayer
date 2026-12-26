@@ -87,7 +87,7 @@ def controls_panel(rows, current):
     return f"""<h2>Controlled delivery gaps</h2>
 <p>Two extra FandirPlayer trials used a generated H.264 and AAC stream. The server paused delivery
 after two seconds of media. A long clock hold counts as a stall under the usual rule.
-The final column shows how late in the trial the video and clock were still moving.</p>
+The final column shows the last observed video and clock signals. A fresh buffer can contain a repeated image.</p>
 <aside><table><thead><tr><th>Network</th><th>Rebuffers</th><th>Longest clock gap</th>
 <th>Last video / clock</th></tr></thead>{body}</table></aside>"""
 
@@ -230,9 +230,9 @@ Compare timing on the same inputs below. The engines expose different signals.</
 <aside><table>{header("Input")}{body}</table></aside>
 <h2>How to read these results</h2>
 <p>Each engine opened the same original URL in its own app process. The order rotated by input.
-Success required two video updates and an advancing clock within {timeout:g} seconds, followed by {watch:g} seconds of observation.
+Success required two video signals and an advancing clock within {timeout:g} seconds, followed by {watch:g} seconds of observation.
 A gap of at least 1.5 seconds in either signal counts as a stall. A failed trial can still have shown a picture.</p>
-<p>The lab polls every 50 ms. FandirPlayer reports displayed buffers, AVPlayer reports video output buffers,
+<p>The lab polls every 50 ms. FandirPlayer reports displayed buffers that can repeat the same image, AVPlayer reports video output buffers,
 and VLC reports a cumulative picture counter that can update in batches. This can delay VLC timing.
 AVPlayer buffers can arrive ahead of presentation. When the clock advances without a video signal,
 the lab cannot confirm what appeared on the TV. The lab checks muted video playback and clock progress. Audible sound, lip sync and long sessions need separate tests.</p>

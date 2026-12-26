@@ -60,6 +60,34 @@ final class LiveTests: XCTestCase {
     }
 
     @MainActor
+    func testInterruptedDelivery() async throws {
+        guard let source = ProcessInfo.processInfo.environment["FP_TEST_INTERRUPTED"] else {
+            throw XCTSkip("Scripts/test.sh starts the loopback fixture server")
+        }
+        let player = FandirPlayer(muted: true)
+        defer { player.stop() }
+        player.start(try XCTUnwrap(URL(string: source)), mode: .live)
+        var heldAt: Double?
+        var resumed = false
+        for _ in 0..<260 {
+            if player.isBuffering {
+                if let heldAt {
+                    XCTAssertEqual(player.position, heldAt, accuracy: 0.05)
+                } else {
+                    heldAt = player.position
+                    XCTAssertEqual(player.position, 2, accuracy: 0.35)
+                }
+            } else if let heldAt, player.position > heldAt + 0.1 { resumed = true }
+            if player.state == .ended { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(player.state, .ended)
+        XCTAssertEqual(player.rebufferCount, 1)
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(player.position, 6, accuracy: 0.15)
+    }
+
+    @MainActor
     func testLiveFieldPlaybackAndDrain() async throws {
         let player = FandirPlayer(muted: true)
         player.start(media("tff.ts"), mode: .live)

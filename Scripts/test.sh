@@ -9,4 +9,4 @@ else
 fi
 Scripts/test-core.sh "$PWD"/Demo/Media/*
 python3 Tests/network.py
-swift test
+python3 -m unittest discover -s Tests -p 'test_*.py'

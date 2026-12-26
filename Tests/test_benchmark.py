@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 from pathlib import Path
@@ -5,12 +6,31 @@ import tempfile
 import unittest
 from unittest.mock import patch, Mock
 
+from Benchmark.device import decode_result
 from Benchmark.emby import movies
+from Benchmark.interruption import check
 from Scripts.benchmark import ENGINES, run, schedule
 from Scripts.report import report, summarize
 
 
 class BenchTests(unittest.TestCase):
+    def test_device_console_ignores_unrelated_output(self):
+        message = b'FPRESULT:' + base64.b64encode(b'{"status":"played"}')
+        self.assertEqual(decode_result(b"warning\r\n\x1b[0m" + message + b"\r\n"), {"status": "played"})
+        with self.assertRaises(RuntimeError):
+            decode_result(b"noise " + message)
+
+    def test_outage_requires_recovery(self):
+        row = dict(status="stalled", motionMs=200, clockMs=150, observedMs=5200,
+                   lastVideoMs=5160, lastClockMs=5190, longestClockGapMs=2100, rebuffers=1)
+        check(row, 4)
+        for key in ["lastVideoMs", "lastClockMs", "rebuffers", "longestClockGapMs"]:
+            with self.assertRaises(ValueError):
+                check(dict(row, **{key: 0}), 4)
+        check(dict(row, status="played", rebuffers=0, longestClockGapMs=50), 1)
+        with self.assertRaises(ValueError):
+            check(row, 1)
+
     def test_order_balanced_across_inputs_and_rounds(self):
         plan = list(schedule(["a", "b", "c"], 3))
         self.assertEqual(len(plan), 27)

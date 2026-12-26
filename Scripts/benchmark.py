@@ -68,6 +68,7 @@ def main():
     ap.add_argument("--movie", action="append", help="Exact name@container, repeatable")
     ap.add_argument("suite", type=Path, nargs="?", help="Local JSON array of id, description, kindHint and url")
     ap.add_argument("--ids", nargs="+")
+    ap.add_argument("--fandir-only", action="store_true", help="Record a FandirPlayer baseline or control")
     devices = ap.add_mutually_exclusive_group()
     devices.add_argument("--apple-tv", help="Physical device ID with the signed benchmark app installed")
     devices.add_argument("--device", help="Dedicated tvOS simulator UDID")
@@ -133,7 +134,10 @@ def main():
     print(out, flush=True)
     build = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], text=True).strip()
     with out.open("x") as f:
-        for index, (r, src, engine) in enumerate(schedule(sources, args.rounds, args.first_round, args.order_offset)):
+        trials = schedule(sources, args.rounds, args.first_round, args.order_offset)
+        if args.fandir_only:
+            trials = (t for t in trials if t[2] == "fandir")
+        for index, (r, src, engine) in enumerate(trials):
             if index:
                 time.sleep(args.gap)
             print(f"{r} {src['id']} {engine}", end=" ", flush=True)

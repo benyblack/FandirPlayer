@@ -21,6 +21,8 @@ struct Result: Encodable {
     var longestVideoGapMs = 0
     var longestClockGapMs = 0
     var updates = 0
+    var lastVideoMs: Int?
+    var lastClockMs: Int?
     var observedMs = 0
     var hardware: Bool?
     var deinterlacing: Bool?
@@ -216,6 +218,8 @@ final class Bench: UIViewController {
                 break
             }
         }
+        result.lastVideoMs = lastPicture
+        result.lastClockMs = lastClock
         if let p = fandir, result.pictureMs != nil {
             result.hardware = p.hardwareDecoding
             result.deinterlacing = p.deinterlacing

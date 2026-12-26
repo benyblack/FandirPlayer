@@ -1,6 +1,7 @@
 """Physical Apple TV transport. Only the redacted result crosses stdout."""
 import base64
 import json
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -21,6 +22,16 @@ def identify(device):
         return data["hardwareProperties"]["productType"], data["deviceProperties"]["osVersionNumber"]
 
 
+def decode_result(log):
+    # FFmpeg can leave a terminal color reset on the same line as the payload.
+    # Accept only ANSI reset codes before our marker, never arbitrary log text.
+    for line in log.splitlines():
+        match = re.fullmatch(rb"(?:\x1b\[[0-9;]*m)*FPRESULT:([A-Za-z0-9+/=]+)", line)
+        if match:
+            return json.loads(base64.b64decode(match[1], validate=True))
+    raise RuntimeError("The benchmark exited without a result")
+
+
 def run_tv(device, bundle, source, engine, args):
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / "trial.json"
@@ -33,9 +44,7 @@ def run_tv(device, bundle, source, engine, args):
         log = ctl("device", "process", "launch", "--device", device,
                   "--terminate-existing", "--console", bundle, "--device-trial",
                   timeout=args.timeout + args.watch + 20)
-        for line in log.splitlines():
-            if line.startswith(b"FPRESULT:"):
-                return json.loads(base64.b64decode(line.split(b":", 1)[1]))
+        return decode_result(log)
     except subprocess.TimeoutExpired:
         pass
     raise RuntimeError("Device did not return a result. Check app launch, permissions and device connection.")

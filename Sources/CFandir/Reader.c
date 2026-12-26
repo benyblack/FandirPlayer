@@ -86,6 +86,9 @@ static int open_source(FPReader *r, const char *source, bool live) {
     if (live) {
         av_dict_set(&options, "probesize", "524288", 0);
         av_dict_set(&options, "fpsprobesize", "3", 0);
+        // TS probes AAC again even when its program table identifies it.
+        // Bound this per-stream lookahead independently of aggregate bitrate.
+        av_dict_set(&options, "max_probe_packets", "3", 0);
     }
     int status = avformat_open_input(&r->format, source, NULL, &options);
     av_dict_free(&options);

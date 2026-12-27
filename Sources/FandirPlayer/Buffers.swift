@@ -43,23 +43,31 @@ func buffer(byteCount: Int, format: CMFormatDescription,
     return sample
 }
 
-struct Stereo {
+struct PCMBufferFactory {
     private var format: CMAudioFormatDescription?
     mutating func make(_ input: FPSample) throws -> CMSampleBuffer {
-        if format == nil || format?.audioStreamBasicDescription?.mSampleRate != Double(input.sample_rate) {
+        guard input.channels == 2 || input.channels == 6, input.sample_rate > 0 else {
+            throw PlayerError("Invalid PCM format")
+        }
+        let channels = UInt32(input.channels)
+        let stride = channels * 2
+        let asbd = format?.audioStreamBasicDescription
+        if asbd?.mSampleRate != Double(input.sample_rate) || asbd?.mChannelsPerFrame != channels {
             var stream = AudioStreamBasicDescription(mSampleRate: Double(input.sample_rate),
                 mFormatID: kAudioFormatLinearPCM, mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-                mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 2,
+                mBytesPerPacket: stride, mFramesPerPacket: 1, mBytesPerFrame: stride, mChannelsPerFrame: channels,
                 mBitsPerChannel: 16, mReserved: 0)
-            try check(CMAudioFormatDescriptionCreate(allocator: nil, asbd: &stream, layoutSize: 0,
-                layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil,
+            var layout = AudioChannelLayout()
+            layout.mChannelLayoutTag = channels == 6 ? kAudioChannelLayoutTag_MPEG_5_1_A : kAudioChannelLayoutTag_Stereo
+            try check(CMAudioFormatDescriptionCreate(allocator: nil, asbd: &stream,
+                layoutSize: MemoryLayout<AudioChannelLayout>.size, layout: &layout, magicCookieSize: 0, magicCookie: nil, extensions: nil,
                 formatDescriptionOut: &format), "Describe PCM")
         }
         guard let format else { throw PlayerError("Missing audio format") }
-        guard let data = input.data, input.size > 0, input.size % 4 == 0 else { throw PlayerError("Invalid PCM") }
+        guard let data = input.data, input.size > 0, Int(input.size) % Int(stride) == 0 else { throw PlayerError("Invalid PCM") }
         return try buffer(byteCount: Int(input.size), format: format,
                           pts: input.time, duration: CMTime(value: 1, timescale: input.sample_rate),
-                          count: Int(input.size) / 4) {
+                          count: Int(input.size) / Int(stride)) {
             $0.copyMemory(from: UnsafeRawBufferPointer(start: data, count: Int(input.size)))
         }
     }

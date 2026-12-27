@@ -27,3 +27,15 @@ ffmpeg -v error -y -i Demo/Media/h264.mp4 -i .build/controls/text.srt -map 0:v -
   -metadata:s:a:0 language=eng -metadata:s:a:1 language=fra -metadata:s:s:0 language=eng -c copy Demo/Media/tracks.mkv
 ffmpeg -v error -y -i Demo/Media/h264.ts -c copy -f hls -hls_time 1 -hls_list_size 0 .build/controls/index.m3u8
 ffmpeg -v error -y -i Demo/Media/tff.ts -c copy -f hls -hls_time 1 -hls_list_size 0 .build/controls/fields.m3u8
+
+# Independent format checks for HDR transfer and six discrete PCM channels.
+for transfer in smpte2084 arib-std-b67; do
+  ffmpeg -y -v error -f lavfi -i "testsrc2=size=320x192:rate=24:duration=1" \
+    -pix_fmt yuv420p10le -color_primaries bt2020 -colorspace bt2020nc -color_trc "$transfer" \
+    -c:v libx265 -preset ultrafast -x265-params log-level=error:pools=2:colorprim=bt2020:transfer=$transfer:colormatrix=bt2020nc ".build/controls/$transfer.mkv"
+done
+for codec in eac3 flac truehd dca; do
+  ffmpeg -y -v error -i Demo/Media/h264.mp4 \
+    -f lavfi -i "aevalsrc=sin(440*t)|sin(550*t)|sin(660*t)|sin(220*t)|sin(770*t)|sin(880*t):s=48000:d=2:c=5.1" \
+    -map 0:v -map 1:a -t 2 -c:v copy -c:a "$codec" -strict -2 ".build/controls/$codec.mkv"
+done

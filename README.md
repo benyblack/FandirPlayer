@@ -52,13 +52,13 @@ The [shared policy](Sources/CFandir/Policy.c) also normalizes large live timesta
 
 | Component | Responsibility |
 | --- | --- |
-| [CFandir](Sources/CFandir/include/CFandir.h) | Open an absolute file path or a network URL, select streams, normalize timestamps, convert video to Annex B and decode audio to stereo PCM. |
+| [CFandir](Sources/CFandir/include/CFandir.h) | Open an absolute file path or a network URL, select streams, normalize timestamps, convert video to Annex B and decode audio to PCM. |
 | [Field decoder](Sources/CFandir/Fields.c) | Decode interlaced H.264, resolve field order and output NV12 pictures with presentation timestamps. |
 | [Apple video](Sources/FandirPlayer/Video.swift) | Extract parameter sets, convert NAL units to length-prefixed samples, request VideoToolbox hardware acceleration, check the selected decoder and reorder pictures. |
 | [Apple playback](Sources/FandirPlayer/FandirPlayer.swift) | Schedule decoded pictures and PCM on one AVSampleBufferRenderSynchronizer, bound read-ahead, pause and stop. |
 | [Android build](Android/CMakeLists.txt) | Cross-compile the same C sources as libfandir.so and link the native test executable for arm64-v8a, API 26 and later. |
 
-The reader returns compressed video. The optional field decoder has a separate C interface. Each video sample is one H.264 or HEVC access unit in decode order. Audio is native-endian signed 16-bit stereo at the source rate. Presentation timestamps and durations share a microsecond timeline. Consume or copy each sample before the next read. One thread owns a reader, with `fp_cancel` available to a second thread before destruction.
+The reader returns compressed video. The optional field decoder has a separate C interface. Each video sample is one H.264 or HEVC access unit in decode order. Audio is native-endian signed 16-bit PCM at the source rate. Stereo is the default. Call `fp_enable_surround` before reading to preserve a known 5.1 layout or fold wider layouts into 5.1. Use `FPSample.channels` for the interleaved stride. Presentation timestamps and durations share a microsecond timeline. Consume or copy each sample before the next read. One thread owns a reader, with `fp_cancel` available to a second thread before destruction.
 
 ## Android TV
 
@@ -93,7 +93,7 @@ adb shell 'cd /data/local/tmp/fandir-player && LD_LIBRARY_PATH=. ./reader-test "
 
 ## Qualification limits
 
-- Selected audio is mixed to stereo. Text tracks support plain SubRip, WebVTT and MOV text payloads. Rendering, styling and bitmap subtitles need further work.
+- Apple clients can use `FandirPlayer(surround: true)` for 5.1 PCM with compatible layouts, including E-AC-3, TrueHD, DTS and FLAC. The OS chooses physical speaker output. Object audio and compressed passthrough are not provided. Text tracks support plain SubRip, WebVTT and MOV text payloads. Rendering, styling and bitmap subtitles need further work.
 - Apple HTTPS is enabled. Android currently supports files and HTTP. Use trusted sources. Encrypted HLS, DRM and custom request headers are outside the current profile.
 - The Apple field renderer accepts 8-bit 4:2:0 H.264. The Android adapter rejects signaled interlaced content. Validate hardware decoding, HDR, thermal load, audio routes and long playback on each target device before deployment.
 - The benchmark measures muted playback. PCM continuity and scheduled timestamps cannot validate speaker output or physical lip sync.
@@ -113,3 +113,8 @@ Copyright 2026 FandirPlayer contributors. The original FandirPlayer code is lice
 The build uses FFmpeg under [LGPL 2.1 or later](docs/licenses/LGPL-2.1.txt). Apple and Android builds check the FFmpeg configuration and static archives. See the [third-party notices](THIRD_PARTY_NOTICES.md) and [distribution checklist](docs/licensing.md#before-distributing-binaries) before shipping a binary.
 
 See [Contributing](CONTRIBUTING.md) for development setup, tests and dependency reviews.
+
+
+### HDR and startup
+
+The Apple HEVC decoder requests 10-bit YUV for PQ and HLG transfer functions and propagates color metadata to the display layer. The host app manages display matching and decides whether to route Dolby Vision to a native player. Live inputs use a 150 ms media analysis budget and skip frame rate sampling. This is a probe budget, not a network timeout. `metrics.openSeconds` reports the latest reader open and `metrics.audioChannels` the PCM output channel count.

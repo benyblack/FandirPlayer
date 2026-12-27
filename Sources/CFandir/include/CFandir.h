@@ -14,9 +14,10 @@ typedef struct {
     const uint8_t *data; // Borrowed until next read or destroy.
     int size;
     int key_frame;
-    int sample_rate; // PCM only: signed 16-bit, interleaved stereo, native endian.
+    int sample_rate; // PCM only: signed 16-bit, interleaved, native endian.
     int interlaced; // Stream-level field order indicates interlace.
     int reorder_depth; // Decoder-reported presentation delay, zero when unknown.
+    int channels; // PCM only: 2 or 6 (L R C LFE Ls Rs). Stereo unless opted in.
 } FPSample;
 
 // All policy structs start zeroed. Times in microseconds except retry delay.
@@ -53,6 +54,8 @@ const char *fp_language(const FPReader *, int index);
 int fp_audio_index(const FPReader *);
 int fp_select(FPReader *, int audio, int subtitle);
 int fp_seek(FPReader *, int64_t us);
+// Set before the first read. Mix wider layouts down to 5.1, never upmix.
+void fp_enable_surround(FPReader *reader);
 int fp_has_audio(const FPReader *reader);
 // 1 = sample, 0 = end of stream, negative = error. Video is Annex B.
 int fp_read(FPReader *reader, FPSample *sample);

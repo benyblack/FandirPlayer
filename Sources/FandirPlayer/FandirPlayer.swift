@@ -9,6 +9,8 @@ public struct PlaybackMetrics: Sendable {
     public internal(set) var queueSeconds = 0.0, recoveryTarget = 0.0
     public internal(set) var holdSeconds = 0.0, decodeSeconds = 0.0
     public internal(set) var audioEnd = 0.0, videoEnd = 0.0
+    public internal(set) var audioChannels = 0
+    public internal(set) var openSeconds = 0.0
     public internal(set) var maxAudioGap = 0.0
 }
 
@@ -54,9 +56,9 @@ public final class FandirPlayer: ObservableObject {
     public var position: TimeInterval { pipeline.clock.currentTime().seconds }
     public var metrics: PlaybackMetrics { pipeline.snapshot }
 
-    public init(muted: Bool = false) {
+    public init(muted: Bool = false, surround: Bool = false) {
         displayLayer.videoGravity = .resizeAspect
-        pipeline = Pipeline(renderer: displayLayer.sampleBufferRenderer, muted: muted)
+        pipeline = Pipeline(renderer: displayLayer.sampleBufferRenderer, muted: muted, surround: surround)
     }
 
     deinit { pipeline.cancel() }
@@ -187,7 +189,8 @@ private final class Pipeline: @unchecked Sendable {
     private var stagedAudio: [CMSampleBuffer] = []
     private var videoCount = 0, audioCount = 0
     private var decoder = Video()
-    private var stereo = Stereo()
+    private let surround: Bool
+    private var pcm = PCMBufferFactory()
     private var target = 0.0
     private var stats = PlaybackMetrics()
     private var published = PlaybackMetrics()
@@ -202,7 +205,8 @@ private final class Pipeline: @unchecked Sendable {
     private var now: Double { CACurrentMediaTime() }
     var snapshot: PlaybackMetrics { lock.withLock { published } }
 
-    init(renderer: AVSampleBufferVideoRenderer, muted: Bool) {
+    init(renderer: AVSampleBufferVideoRenderer, muted: Bool, surround: Bool) {
+        self.surround = surround
         screen = renderer
         audio.isMuted = muted
         clock.delaysRateChangeUntilHasSufficientMediaData = false
@@ -305,7 +309,7 @@ private final class Pipeline: @unchecked Sendable {
         cues.removeAll()
         showing = nil
         decoder = Video(live: live, softwareAVC: softwareAVC)
-        stereo = Stereo()
+        pcm = PCMBufferFactory()
         clock.setRate(0, time: CMTime(seconds: seconds, preferredTimescale: 1_000_000))
     }
 
@@ -430,7 +434,8 @@ private final class Pipeline: @unchecked Sendable {
                     cues.append((start, start + max(0.1, input.duration.seconds), text))
                 }
             } else if input.kind == FP_PCM {
-                try enqueue(stereo.make(input), video: false, listener: listener)
+                stats.audioChannels = Int(input.channels)
+                try enqueue(pcm.make(input), video: false, listener: listener)
             } else {
                 let start = now
                 let decoded: [CMSampleBuffer]
@@ -508,7 +513,10 @@ private final class Pipeline: @unchecked Sendable {
             if requested != epoch { throw CancellationError() }
             self.reader = reader
         }
+        if surround { fp_enable_surround(reader) }
+        let opening = now
         let status = live ? fp_open_live(reader, source) : fp_open(reader, source)
+        stats.openSeconds = now - opening
         guard status == 0 else { throw PlayerError(String(cString: fp_error(reader))) }
         let index = selection.audio.map(Int32.init) ?? fp_audio_index(reader)
         guard fp_select(reader, index, Int32(selection.subtitle ?? -1)) == 0 else {

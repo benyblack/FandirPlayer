@@ -91,6 +91,7 @@ private final class NativeDecoder: PictureDecoder {
     private(set) var hardware = false
     private var pending: [CMSampleBuffer] = []
     private var pictures = PictureBuffers()
+    private var hdrTransfer: String?
 
     deinit {
         if let session { VTDecompressionSessionInvalidate(session) }
@@ -114,10 +115,18 @@ private final class NativeDecoder: PictureDecoder {
         guard let format else { throw PlayerError("Missing video format") }
         let preferences = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true] as CFDictionary
         // The display layer needs shareable surfaces, including with a software decoder.
-        let attributes: [CFString: Any] = [
+        var attributes: [CFString: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
             kCVPixelBufferMetalCompatibilityKey: true
         ]
+        // Keep HDR material in 10-bit YUV. Never infer HDR from bit depth alone.
+        if hevc, let transfer = CMFormatDescriptionGetExtension(format,
+            extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String,
+           transfer == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String ||
+           transfer == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String {
+            hdrTransfer = transfer
+            attributes[kCVPixelBufferPixelFormatTypeKey] = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        }
         try check(VTDecompressionSessionCreate(allocator: nil, formatDescription: format,
             decoderSpecification: preferences, imageBufferAttributes: attributes as CFDictionary,
             outputCallback: nil, decompressionSessionOut: &session), "Start decoder")
@@ -170,6 +179,16 @@ private final class NativeDecoder: PictureDecoder {
             }, "Decode picture")
         try check(output.status, "Video output")
         guard let image = output.image else { throw PlayerError("Decoder returned no picture") }
+        if let hdrTransfer {
+            // Some hardware pools omit the transfer attachment. Preserve the
+            // stream's VUI, including color matrix and primaries when present.
+            CVBufferSetAttachment(image, kCVImageBufferTransferFunctionKey, hdrTransfer as CFString, .shouldPropagate)
+            for key in [kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey] {
+                if let value = CMFormatDescriptionGetExtension(format, extensionKey: key) {
+                    CVBufferSetAttachment(image, key, value, .shouldPropagate)
+                }
+            }
+        }
         let decoded = try pictures.make(image, pts: input.time, duration: input.duration)
         let index = pending.lastIndex { $0.presentationTimeStamp <= input.time }.map { $0 + 1 } ?? 0
         pending.insert(decoded, at: index)

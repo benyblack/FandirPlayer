@@ -480,10 +480,10 @@ private final class Pipeline: @unchecked Sendable {
                 return policy.update(running: running, videoAhead: ahead, input: level)
             }
             let waiting = policy.buffering
+            if waiting || held { stats.recoveryTarget = policy.recoverySeconds }
             if waiting != held {
                 if waiting {
                     stats.holds += 1
-                    stats.recoveryTarget = policy.recoverySeconds
                     since = now
                 } else if let start = since {
                     stats.holdSeconds += now - start

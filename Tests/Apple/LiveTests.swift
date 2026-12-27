@@ -74,6 +74,21 @@ final class LiveTests: XCTestCase {
         XCTAssertEqual(policy.recoveries, 4)
     }
 
+    func testReturningPacketsCanExposeALargerDeficit() {
+        var policy = LivePolicy()
+        XCTAssertTrue(policy.update(running: true, videoAhead: 0,
+            input: .init(seconds: 0, full: false, empty: true, closed: false)))
+        XCTAssertEqual(policy.recoverySeconds, 0.22, accuracy: 0.001)
+        XCTAssertTrue(policy.update(running: true, videoAhead: 0,
+            input: .init(seconds: 0.25, full: false, empty: false, closed: false, jitter: 400_000)))
+        XCTAssertEqual(policy.recoverySeconds, 0.40, accuracy: 0.001)
+        XCTAssertTrue(policy.update(running: true, videoAhead: 0,
+            input: .init(seconds: 0.35, full: false, empty: false, closed: false)))
+        XCTAssertFalse(policy.update(running: true, videoAhead: 0,
+            input: .init(seconds: 0.41, full: false, empty: false, closed: false)))
+        XCTAssertEqual(policy.recoveries, 1)
+    }
+
     func testWrappedQueueKeepsFIFOAndExactLevel() throws {
         let reader = try XCTUnwrap(fp_create())
         defer { fp_destroy(reader) }

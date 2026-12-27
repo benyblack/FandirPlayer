@@ -26,6 +26,9 @@ void fp_delivery(FPBufferPolicy *p, int64_t wall_us, int64_t video_us, int block
 int fp_hold(FPBufferPolicy *p, int playing, int64_t ahead_us, int64_t queued_us,
             int empty, int full, int closed) {
     if (p->holding) {
+        // A blocked read may only reveal the size of the outage when the
+        // first packet returns. Finish building that reserve before resuming.
+        if (p->jitter_us > p->target_us) p->target_us = p->jitter_us;
         if (closed || full || queued_us >= p->target_us) {
             p->holding = 0;
             p->recovery_at_us = p->delivered_us;

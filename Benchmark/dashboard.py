@@ -48,6 +48,10 @@ def validation(rows, current):
                         f'{row.get("jumps", 0)} timestamp repairs · {row.get("corruptPackets", 0)} discarded</small>')
             if row.get("pixelCheck"):
                 evidence += '<small>Pixel changes sampled</small>'
+                if "gapMediaStartMs" in row:
+                    evidence += (f'<small>At {row["gapMediaStartMs"]/1000:.2f}–{row["gapMediaEndMs"]/1000:.2f} s '
+                                 f'· {row["gapEnqueuedFrames"]:,} pictures enqueued · '
+                                 f'{row["gapSurfaceChanges"]:,} surface changes</small>')
         body += (f'<tr><td>{label}<small>{detail}</small></td><td>{status}</td><td>{evidence}</td>'
                  f'<td>{row["peakRSSMiB"]} MiB<small>{row["cpuPercent"]:.1f}% CPU</small></td></tr>')
         checkpoints = row.get("checkpoints", [])

@@ -129,3 +129,5 @@ A break in the connection to the developer computer may lose a pending trial. Th
 ### Verification boundaries
 
 Pull requests exercise the generated clips, native reader, Apple playback tests, local HTTP recovery and the Android adapter build. The separate physical-device suite requires a signed app, the selected Apple TV and a local network. Run the two control scripts before using real URLs. Review all seven validation rows and the 100-switch result. Keep any timeouts in the comparison. Record the signed build revision and use `--baseline` only with matching trial settings. Credentials, viewing history, release signing and physical-device addresses stay outside CI.
+
+Motion trials record the media times at the edges of the longest gap, pictures enqueued and display surface changes during it. A static source can produce many new surfaces with identical pixels. To investigate a stall, compare that interval with the original content and the clock gap. The original classification is retained even for a likely static scene.

@@ -36,6 +36,8 @@ struct Result: Encodable {
     var clockMs: Int?
     var longestVideoGapMs = 0
     var longestClockGapMs = 0
+    var gapMediaStartMs: Int?, gapMediaEndMs: Int?
+    var gapEnqueuedFrames: Int?, gapSurfaceChanges: Int?
     var updates = 0
     var lastVideoMs: Int?
     var lastClockMs: Int?
@@ -98,6 +100,7 @@ final class Bench: UIViewController {
     private var output: AVPlayerItemVideoOutput?
     private var vlc: VLCMediaPlayer?
     private var previous: CVPixelBuffer?
+    private var surfaceChanges = 0
     private var pictures = 0
     private let titleLabel = UILabel()
     private let surface = UIView()
@@ -275,7 +278,6 @@ final class Bench: UIViewController {
             return (changed, ms >= 0 ? Double(ms) / 1000 : nil, nil)
         }
         guard let image else { return (false, time, nil) }
-        if verifyMotion { return (contentChanged(image), time, nil) }
         let changed: Bool
         if let previous, let old = CVPixelBufferGetIOSurface(previous),
            let current = CVPixelBufferGetIOSurface(image) {
@@ -284,7 +286,8 @@ final class Bench: UIViewController {
             changed = previous !== image
         }
         previous = image
-        return (changed, time, nil)
+        if changed { surfaceChanges += 1 }
+        return (verifyMotion ? contentChanged(image) : changed, time, nil)
     }
 
     private func measure(_ trial: Trial) async -> Result {
@@ -298,6 +301,8 @@ final class Bench: UIViewController {
         var nextSample = 0, nextCheckpoint = 60000
         load(trial)
         var lastPicture: Int?
+        var lastPictureTime: Double?
+        var lastEnqueued = 0, lastSurface = 0
         var lastClock: Int?
         var lastTime: Double?
         var confirmed: Int?
@@ -324,11 +329,25 @@ final class Bench: UIViewController {
                 result.error = error
                 break
             }
-            if let prev = lastPicture { result.longestVideoGapMs = max(result.longestVideoGapMs, ms - prev) }
+            // Preserve the original stall threshold while distinguishing a
+            // still scene from a stalled clock or an empty output queue.
+            if let prev = lastPicture, ms - prev > result.longestVideoGapMs {
+                result.longestVideoGapMs = ms - prev
+                if verifyMotion, let start = lastPictureTime, let end = s.time,
+                   start.isFinite, end.isFinite, abs(start) < 1e12, abs(end) < 1e12, let p = fandir {
+                    result.gapMediaStartMs = Int(start * 1000)
+                    result.gapMediaEndMs = Int(end * 1000)
+                    result.gapEnqueuedFrames = p.metrics.videoFrames - lastEnqueued
+                    result.gapSurfaceChanges = surfaceChanges - lastSurface
+                }
+            }
             if let prev = lastClock { result.longestClockGapMs = max(result.longestClockGapMs, ms - prev) }
             if s.picture {
                 result.updates += 1
                 lastPicture = ms
+                lastPictureTime = s.time
+                lastSurface = surfaceChanges
+                lastEnqueued = fandir?.metrics.videoFrames ?? 0
                 if result.pictureMs == nil { result.pictureMs = ms }
                 if result.updates == 2 { result.motionMs = ms }
             }

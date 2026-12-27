@@ -36,7 +36,7 @@ def trial_request(source, engine, args):
     return dict(engine=engine, url=source["url"], live=source.get("isLive", False),
                 verifyMotion=source.get("verifyMotion", False), finite=source.get("finite", False),
                 timeout=args.timeout, watch=args.watch, switches=source.get("switches"),
-                channels=source.get("channels"))
+                channels=source.get("channels"), startAt=source.get("startAt"))
 
 
 def run_tv(device, bundle, source, engine, args):

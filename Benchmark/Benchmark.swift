@@ -15,6 +15,7 @@ struct Trial: Decodable {
     let switches: Int?
     let channels: [URL]?
     let finite: Bool?
+    let startAt: Double?
 }
 
 struct Result: Encodable {
@@ -28,6 +29,7 @@ struct Result: Encodable {
     var switchMs: [Int]?
     var failures: Int?
     var warmup: String?
+    var startAt: Double?
     var checkpoints: [Checkpoint] = []
     var appRevision = Bundle.main.object(forInfoDictionaryKey: "FPRevision") as? String
     var pixelCheck: Bool?
@@ -171,7 +173,7 @@ final class Bench: UIViewController {
             let teardown = Int((CACurrentMediaTime() - at) * 1000)
             let channel = Trial(engine: .fandir, url: channels[i % channels.count], timeout: trial.timeout,
                                 watch: trial.watch, live: true, verifyMotion: trial.verifyMotion,
-                                switches: nil, channels: nil, finite: trial.finite)
+                                switches: nil, channels: nil, finite: trial.finite, startAt: nil)
             let result = await measure(channel)
             if i == 0 { summary.pictureMs = result.pictureMs; summary.warmup = result.status }
             else { samples.append(result.status == "played" ? teardown + (result.pictureMs ?? 0) : -1) }
@@ -300,6 +302,28 @@ final class Bench: UIViewController {
         result.peakRSSMiB = result.initialRSSMiB
         var nextSample = 0, nextCheckpoint = 60000
         load(trial)
+        if let position = trial.startAt, let p = fandir {
+            result.startAt = position
+            var requested = false
+            while CACurrentMediaTime() - start < trial.timeout {
+                if case .failed = p.state {
+                    result.status = "failed"
+                    result.error = "Seek failed"
+                    return result
+                }
+                if p.state == .playing {
+                    if !requested {
+                        p.seek(to: position)
+                        requested = true
+                    } else if p.position >= position && p.position < position + 2 { break }
+                }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            guard requested, p.state == .playing, p.position >= position, p.position < position + 2 else {
+                result.error = "Seek not confirmed"
+                return result
+            }
+        }
         var lastPicture: Int?
         var lastPictureTime: Double?
         var lastEnqueued = 0, lastSurface = 0

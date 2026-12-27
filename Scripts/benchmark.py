@@ -79,6 +79,7 @@ def main():
     ap.add_argument("--gap", type=float, default=4)
     ap.add_argument("--switches", type=int, default=0, help="Fandir-only warm process channel changes")
     ap.add_argument("--motion", action="store_true", help="Sample changed pixels in FandirPlayer")
+    ap.add_argument("--start-at", type=float, help="Seek to a movie position in seconds for FandirPlayer diagnosis")
     args = ap.parse_args()
     if not all(math.isfinite(x) for x in (args.timeout, args.watch, args.gap)):
         ap.error("Trial settings must be finite")
@@ -108,8 +109,13 @@ def main():
             ap.error("Provide safe source labels without URLs or keys")
         if urlparse(src["url"]).scheme not in ("http", "https"):
             ap.error("Only HTTP(S) sources are supported")
-        for field in ("switches", "channels"):
+        for field in ("switches", "channels", "startAt"):
             src.pop(field, None)
+        if args.start_at is not None:
+            if (not args.fandir_only or src.get("isLive") or args.switches
+                    or not math.isfinite(args.start_at) or not 0 < args.start_at < 1e9):
+                ap.error("Use --start-at with a positive movie position and --fandir-only")
+            src["startAt"] = args.start_at
         if args.motion:
             src["verifyMotion"] = True
     if args.switches:

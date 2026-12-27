@@ -36,6 +36,8 @@ def validation(rows, current):
         label = escape(row["name"])
         seconds = row["observedMs"] / 1000
         detail = f'{seconds:,.1f} s · {escape(row["revision"])}'
+        if row.get("startAt"):
+            detail += f' · seek to {row["startAt"]:g} s'
         status = escape(row["status"])
         if "switchMs" in row:
             good = sorted(v for v in row["switchMs"] if v > 0)
@@ -53,7 +55,7 @@ def validation(rows, current):
                                  f'· {row["gapEnqueuedFrames"]:,} pictures enqueued · '
                                  f'{row["gapSurfaceChanges"]:,} surface changes</small>')
         body += (f'<tr><td>{label}<small>{detail}</small></td><td>{status}</td><td>{evidence}</td>'
-                 f'<td>{row["peakRSSMiB"]} MiB<small>{row["cpuPercent"]:.1f}% CPU</small></td></tr>')
+                 f'<td>{row["peakRSSMiB"]} MiB<small>{row.get("cpuPercent", 0):.1f}% CPU</small></td></tr>')
         checkpoints = row.get("checkpoints", [])
         if checkpoints:
             updates = "Switches" if "switchMs" in row else "Picture updates"

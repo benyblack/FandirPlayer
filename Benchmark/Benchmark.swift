@@ -27,6 +27,7 @@ struct Result: Encodable {
     var pcmFrames: Int?, maxAudioGapMs: Int?, maxEnqueueSkewMs: Int?
     var switchMs: [Int]?
     var failures: Int?
+    var warmup: String?
     var checkpoints: [Checkpoint] = []
     var appRevision = Bundle.main.object(forInfoDictionaryKey: "FPRevision") as? String
     var pixelCheck: Bool?
@@ -136,8 +137,8 @@ final class Bench: UIViewController {
         // The host terminates the isolated process before starting the next trial.
         titleLabel.text = "  \(trial.engine.rawValue)   •   \(result.status)"
         if command, let data = try? JSONEncoder().encode(result) {
-            print("FPRESULT:" + data.base64EncodedString())
-            fflush(stdout)
+            let message = "\nFPRESULT:" + data.base64EncodedString() + "\n"
+            FileHandle.standardOutput.write(Data(message.utf8))
             exit(0)
         }
         let file = cache.appendingPathComponent("result.json")
@@ -169,7 +170,7 @@ final class Bench: UIViewController {
                                 watch: trial.watch, live: true, verifyMotion: trial.verifyMotion,
                                 switches: nil, channels: nil, finite: trial.finite)
             let result = await measure(channel)
-            if i == 0 { summary.pictureMs = result.pictureMs }
+            if i == 0 { summary.pictureMs = result.pictureMs; summary.warmup = result.status }
             else { samples.append(result.status == "played" ? teardown + (result.pictureMs ?? 0) : -1) }
             summary.peakRSSMiB = max(summary.peakRSSMiB, result.peakRSSMiB)
             if i % 10 == 0 {
@@ -179,7 +180,7 @@ final class Bench: UIViewController {
         }
         summary.switchMs = samples
         summary.failures = samples.filter { $0 < 0 }.count
-        summary.status = summary.failures == 0 && summary.pictureMs != nil ? "played" : "failed"
+        summary.status = summary.failures == 0 && summary.warmup == "played" ? "played" : "failed"
         summary.finalRSSMiB = residentMiB()
         summary.observedMs = Int((CACurrentMediaTime() - start) * 1000)
         summary.cpuPercent = 100 * (cpuSeconds() - cpu) / (CACurrentMediaTime() - start)

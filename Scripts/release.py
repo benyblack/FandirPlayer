@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import zipfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,6 +74,7 @@ def collect(kit, revision, archive, digest, env):
         "ninja": output(kit, "ninja", "--version"),
     }
     builds = {}
+    run(kit, "Scripts/android-aar.sh", ".build/android/libfandir.so", "Android/FandirPlayer.aar", env=env)
     for sdk in [*APPLE, "android"]:
         prefix = vendor / sdk
         target = kit / "Relink" / sdk
@@ -88,7 +90,10 @@ def collect(kit, revision, archive, digest, env):
             product = kit / "Vendor/CFandir.xcframework" / APPLE[sdk][0] / "libCFandir.a"
             platform = output(kit, "xcrun", "--sdk", sdk, "--show-sdk-version")
         suffix = ".c.o" if sdk == "android" else ".o"
-        require(sorted(p.name for p in objects) == ["Fields" + suffix, "Policy" + suffix, "Reader" + suffix],
+        wrappers = ["Fields", "Policy", "Reader"]
+        if sdk == "android":
+            wrappers.insert(0, "Bridge")
+        require(sorted(p.name for p in objects) == [name + suffix for name in wrappers],
                 f"Unexpected wrapper objects for {sdk}")
         for obj in objects:
             shutil.copyfile(obj, target / obj.name)
@@ -113,6 +118,10 @@ def collect(kit, revision, archive, digest, env):
 def verify_binaries(kit, modified):
     apple = kit / ("Relinked" if modified else "Vendor") / "CFandir.xcframework"
     android = kit / ("Relinked" if modified else "Android") / "arm64-v8a/libfandir.so"
+    aar = kit / ("Relinked" if modified else "Android") / "FandirPlayer.aar"
+    with zipfile.ZipFile(aar) as bundle:
+        require(bundle.read("jni/arm64-v8a/libfandir.so") == android.read_bytes(), "AAR native binary mismatch")
+        require(bundle.getinfo("classes.jar").file_size > 0, "Empty Android adapter")
     for sdk in [*APPLE, "android"]:
         path = android if sdk == "android" else apple / APPLE[sdk][0] / "libCFandir.a"
         data = path.read_bytes()
@@ -143,6 +152,7 @@ def verify_kit(kit, env):
         path.write_text('#error "Relink must consume the distributed objects"\n')
     run(kit, "Scripts/build-apple.sh", "--relink", env=env)
     run(kit, "Scripts/build-android.sh", "--relink", env=env)
+    run(kit, "Scripts/android-aar.sh", "Relinked/arm64-v8a/libfandir.so", "Relinked/FandirPlayer.aar", env=env)
     verify_binaries(kit, True)
     (kit / "Vendor/CFandir.xcframework").rename(kit / "Vendor/CFandir.original.xcframework")
     (kit / "Relinked/CFandir.xcframework").rename(kit / "Vendor/CFandir.xcframework")

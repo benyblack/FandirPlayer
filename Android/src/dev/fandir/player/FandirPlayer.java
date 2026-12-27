@@ -1,0 +1,390 @@
+package dev.fandir.player;
+
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
+import android.media.MediaCodec;
+import android.media.MediaFormat;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
+import android.view.Surface;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+
+/** One session per tune. Listener methods run on the playback worker.
+ * The application owns the Surface and audio focus. Close before changing
+ * surfaces, then awaitStopped on a background thread before releasing it. */
+public final class FandirPlayer implements AutoCloseable {
+    static { System.loadLibrary("fandir"); }
+    public enum State { OPENING, PLAYING, PAUSED, BUFFERING, RECOVERING, ENDED, FAILED, STOPPED }
+    public interface Listener {
+        void state(State state);
+        default void track(int index, boolean subtitle, String language) {}
+        default void cue(String text, long ptsUs, long durationUs) {}
+        default void decoder(String name) {}
+    }
+    private static native long create();
+    private static native int open(long ptr, String source, boolean live, long seekUs, int audio, int sub, int[] info);
+    private static native byte[] read(long ptr, long[] metadata);
+    private static native String track(long ptr, int index);
+    private static native void cancel(long ptr);
+    private static native void destroy(long ptr);
+    private static native int retryDelay(int failures);
+    private static native boolean hold(long ptr, long ahead, long queued, boolean empty, boolean full,
+                                       boolean closed, long wallUs, long mediaUs);
+
+    private final Surface surface;
+    private final Listener listener;
+    private final boolean muted;
+    private Thread worker;
+    private volatile boolean paused, stopped;
+    private long handle;
+    private volatile long videoFrames, pcmFrames, positionUs;
+    private volatile int retries, holds;
+    private String failedCodec;
+    private static final class DecoderTimeout extends Exception {}
+    public long videoFrames() { return videoFrames; }
+    public long pcmFrames() { return pcmFrames; }
+    public long positionUs() { return positionUs; }
+    public int retries() { return retries; }
+    public int rebuffers() { return holds; }
+
+    public FandirPlayer(Surface output, boolean muted, Listener listener) {
+        this.surface = output;
+        this.listener = listener;
+        this.muted = muted;
+    }
+
+    public void start(String source, boolean live) { start(source, live, 0, -1, -1); }
+
+    /** Reopen at a desired position and track selection. -1 = default audio / no text. */
+    public synchronized void start(String source, boolean live, long seekUs, int audio, int subtitle) {
+        if (worker != null || stopped) throw new IllegalStateException("Session already used");
+        if (seekUs < 0 || (live && seekUs != 0)) throw new IllegalArgumentException("Invalid seek");
+        worker = new Thread(() -> run(source, live, seekUs, audio, subtitle), "Fandir playback");
+        worker.start();
+    }
+
+    public void pause() { paused = true; }
+    public void play() { paused = false; }
+
+    public synchronized void close() {
+        stopped = true;
+        if (handle != 0) cancel(handle);
+    }
+
+    public void awaitStopped() throws InterruptedException {
+        Thread t;
+        synchronized (this) { t = worker; }
+        if (t != null && t != Thread.currentThread()) t.join();
+    }
+
+    private void run(String source, boolean live, long seekUs, int audio, int subtitle) {
+        int consecutive = 0;
+        State terminal = State.FAILED;
+        try {
+            while (!stopped) {
+                listener.state(retries == 0 ? State.OPENING : State.RECOVERING);
+                synchronized (this) {
+                    if (stopped) break;
+                    handle = create();
+                    if (handle == 0) break;
+                }
+                int status;
+                long before = videoFrames;
+                long start = System.nanoTime();
+                try {
+                    int[] info = new int[4];
+                    status = open(handle, source, live, seekUs, audio, subtitle, info);
+                    if (status == 0) {
+                        for (int i = 0; i < info[3]; i++) {
+                            String track = track(handle, i);
+                            if (track != null) listener.track(i, track.startsWith("4:"), track.substring(2));
+                        }
+                        Output output = new Output();
+                        try {
+                            status = output.render(info, live, seekUs);
+                        } catch (DecoderTimeout | MediaCodec.CodecException failure) {
+                            if (failedCodec != null || videoFrames != before || output.codecName == null) throw failure;
+                            failedCodec = output.codecName;
+                            retries++;
+                            continue;
+                        }
+                    }
+                } finally {
+                    synchronized (this) { destroy(handle); handle = 0; }
+                }
+                if (!live || !source.startsWith("http") || status == -1) {
+                    if (status == 0 && videoFrames > before) terminal = State.ENDED;
+                    break;
+                }
+                if (videoFrames - before >= 100 && System.nanoTime() - start > 30000000000L) consecutive = 0;
+                int delay = retryDelay(consecutive++);
+                if (delay < 0 || stopped) break;
+                retries++;
+                for (int i = 0; i < delay && !stopped; i += 10) Thread.sleep(10);
+            }
+        } catch (Exception failure) {
+            // Do not expose a URL from a framework exception.
+            terminal = State.FAILED;
+        } finally {
+            listener.state(stopped ? State.STOPPED : terminal);
+        }
+    }
+
+    private static final class Packet {
+        final long[] meta = new long[7];
+        final byte[] data;
+        Packet(long ptr) { data = read(ptr, meta); }
+        long duration() { return meta[1] == 1 || meta[1] == 2 ? Math.max(0, meta[3]) : 0; }
+    }
+
+    // HEVC expects concatenated Annex B VPS, SPS and PPS in csd-0.
+    private static ByteBuffer hevcConfiguration(byte[] packet) {
+        ByteBuffer result = ByteBuffer.allocate(packet.length + 12);
+        int start = -1, mask = 0;
+        for (int i = 0; i <= packet.length; i++) {
+            if (i < packet.length && (i < 2 || packet[i] != 1 || packet[i-1] != 0 || packet[i-2] != 0)) continue;
+            int end = i == packet.length ? i : i - 2;
+            while (end > 0 && packet[end - 1] == 0) end--;
+            if (start >= 0 && end > start) {
+                int type = ((packet[start] & 255) >> 1) & 63;
+                if (type >= 32 && type <= 34 && (mask & (1 << (type - 32))) == 0) {
+                    result.putInt(1).put(packet, start, end - start);
+                    mask |= 1 << (type - 32);
+                }
+            }
+            start = i + 1;
+            if (mask == 7) { result.flip(); return result; }
+        }
+        return null;
+    }
+
+    private final class Output {
+        private final ArrayDeque<Packet> queue = new ArrayDeque<>();
+        private final MediaCodec.BufferInfo frame = new MediaCodec.BufferInfo();
+        private int bytes;
+        private long queued, delivered;
+        private boolean full, closed;
+        private volatile boolean done;
+        private MediaCodec codec;
+        private String codecName;
+        private MediaCodec decoder(String mime) throws Exception {
+            if (failedCodec == null) return MediaCodec.createDecoderByType(mime);
+            for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+                if (info.isEncoder() || info.getName().equals(failedCodec)) continue;
+                for (String type : info.getSupportedTypes())
+                    if (type.equals(mime)) return MediaCodec.createByCodecName(info.getName());
+            }
+            throw new IllegalStateException("No alternative decoder");
+        }
+        private AudioTrack audio;
+        private long anchor = -1, clockStart, pauseStart, lastVideoEnd, floor;
+        private long audioBase, audioStart, written, lastHead, headTime, mediaTime;
+        private int rate;
+        private boolean buffering, suspended;
+        private State state;
+
+        private void produce() {
+            try {
+                while (!done && !stopped) {
+                    Packet p = new Packet(handle);
+                    synchronized (queue) {
+                        while (!done && !stopped && (queue.size() >= 256 || queued >= 1500000 ||
+                                bytes + (p.data == null ? 0 : p.data.length) > 4194304)) {
+                            full = true;
+                            queue.wait(20);
+                        }
+                        full = false;
+                        if (done || stopped) break;
+                        queue.addLast(p);
+                        if (p.data != null) bytes += p.data.length;
+                        queued += p.duration();
+                        delivered += p.duration();
+                        if (p.data == null) break;
+                    }
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally { synchronized (queue) { closed = true; } }
+        }
+
+        private void state(State next) {
+            if (next != state) { state = next; listener.state(next); }
+        }
+
+        private long clock() {
+            if (anchor < 0) return floor;
+            if (audio != null && written > 0) {
+                long played = Integer.toUnsignedLong(audio.getPlaybackHeadPosition());
+                long at = suspended ? pauseStart : System.nanoTime();
+                if (played != lastHead) { lastHead = played; headTime = at; }
+                if (played > 0) {
+                    // Anchor the fallback clock at the last output sample. Returning
+                    // to the original wall clock on starvation jumps video forward.
+                    long elapsed = Math.max(0, (at - headTime) / 1000);
+                    mediaTime = Math.max(mediaTime, audioBase + played * 1000000 / rate + elapsed);
+                    return mediaTime;
+                }
+            }
+            return anchor + ((suspended ? pauseStart : System.nanoTime()) - clockStart) / 1000;
+        }
+
+        private void suspend(boolean value) {
+            if (value != suspended) {
+                suspended = value;
+                if (value) {
+                    pauseStart = System.nanoTime();
+                    if (audio != null) audio.pause();
+                } else {
+                    long duration = System.nanoTime() - pauseStart;
+                    clockStart += duration;
+                    headTime += duration;
+                    if (audio != null) audio.play();
+                }
+            }
+            if (paused) state(State.PAUSED);
+            else if (buffering) state(State.BUFFERING);
+            else if (anchor >= 0) state(State.PLAYING);
+        }
+
+        int render(int[] info, boolean live, long seekUs) throws Exception {
+            floor = seekUs;
+            Thread producer = new Thread(this::produce, "Fandir input");
+            producer.start();
+            long previous = System.nanoTime();
+            try {
+                while (!stopped) {
+                    positionUs = clock();
+                    Packet p;
+                    synchronized (queue) {
+                        long now = System.nanoTime();
+                        boolean wait = live && anchor >= 0 && hold(handle, lastVideoEnd - positionUs,
+                                queued, queue.isEmpty(), full, closed, (now - previous) / 1000, delivered);
+                        previous = now;
+                        delivered = 0;
+                        if (wait && !buffering) holds++;
+                        buffering = wait;
+                        p = paused || wait ? null : queue.pollFirst();
+                        if (p != null) {
+                            if (p.data != null) bytes -= p.data.length;
+                            queued -= p.duration();
+                            queue.notifyAll();
+                        } else if (queue.isEmpty() && closed && !paused) return -1;
+                    }
+                    suspend(paused || buffering);
+                    if (p == null) { Thread.sleep(5); continue; }
+                    if (p.data == null) {
+                        if (p.meta[0] == 0 && codec != null) {
+                            send(null, 0);
+                            long until = System.nanoTime() + 3000000000L;
+                            while (!stopped && System.nanoTime() < until && !drain(10000)) {}
+                        }
+                        return (int)p.meta[0];
+                    }
+                    long pts = p.meta[2];
+                    if (p.meta[1] == 4) {
+                        listener.cue(new String(p.data, StandardCharsets.UTF_8), pts, p.meta[3]);
+                    } else if (p.meta[1] == 3) {
+                        if (anchor >= 0 && pts >= anchor - 30000) writeAudio(p);
+                    } else {
+                        if (codec == null) {
+                            if (p.meta[5] == 0) continue;
+                            if (p.meta[6] != 0) return -1; // No field renderer on this adapter yet.
+                            String mime = p.meta[1] == 1 ? "video/avc" : "video/hevc";
+                            codec = decoder(mime);
+                            codecName = codec.getName();
+                            listener.decoder(codecName);
+                            MediaFormat f = MediaFormat.createVideoFormat(mime, info[0], info[1]);
+                            f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4194304);
+                            if (p.meta[1] == 2) {
+                                ByteBuffer config = hevcConfiguration(p.data);
+                                if (config != null) f.setByteBuffer("csd-0", config);
+                            }
+                            codec.configure(f, surface, null, 0);
+                            codec.start();
+                        }
+                        send(p.data, pts);
+                        lastVideoEnd = Math.max(lastVideoEnd, pts + p.duration());
+                        drain(0);
+                    }
+                }
+                return 0;
+            } finally {
+                done = true;
+                cancel(handle);
+                producer.join();
+                if (codec != null) codec.release();
+                if (audio != null) audio.release();
+            }
+        }
+
+        private void send(byte[] data, long pts) throws Exception {
+            long until = System.nanoTime() + 5000000000L;
+            while (!stopped) {
+                int slot = codec.dequeueInputBuffer(5000);
+                if (slot >= 0) {
+                    if (data != null) codec.getInputBuffer(slot).put(data);
+                    codec.queueInputBuffer(slot, 0, data == null ? 0 : data.length, pts,
+                            data == null ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0);
+                    return;
+                }
+                drain(0);
+                if (System.nanoTime() > until) throw new DecoderTimeout();
+            }
+        }
+
+        private boolean drain(long timeout) throws Exception {
+            int slot = codec.dequeueOutputBuffer(frame, timeout);
+            if (slot < 0) return false;
+            boolean eos = (frame.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+            long pts = frame.presentationTimeUs;
+            boolean show = frame.size > 0 && pts >= floor;
+            if (show) {
+                if (anchor < 0) {
+                    anchor = pts;
+                    clockStart = System.nanoTime();
+                    state(State.PLAYING);
+                }
+                if (pts - clock() > 3000000) throw new IllegalStateException("Video timeline gap");
+                while (!stopped && pts - clock() > 35000) Thread.sleep(3);
+                long delta = pts - clock();
+                if (!stopped && delta > -150000) {
+                    codec.releaseOutputBuffer(slot, System.nanoTime() + Math.max(0, delta) * 1000);
+                    videoFrames++;
+                    return eos;
+                }
+            }
+            codec.releaseOutputBuffer(slot, false);
+            return eos;
+        }
+
+        private void writeAudio(Packet p) throws Exception {
+            if (audio == null || rate != p.meta[4]) {
+                if (audio != null) audio.release();
+                rate = (int)p.meta[4];
+                int stereo = AudioFormat.CHANNEL_OUT_STEREO, pcm = AudioFormat.ENCODING_PCM_16BIT;
+                audio = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+                    .setAudioFormat(new AudioFormat.Builder().setChannelMask(stereo).setEncoding(pcm).setSampleRate(rate).build())
+                    .setBufferSizeInBytes(Math.max(rate * 3, AudioTrack.getMinBufferSize(rate, stereo, pcm))).build();
+                audio.setVolume(muted ? 0 : 1);
+                audioBase = p.meta[2];
+                lastHead = written = 0;
+                audio.play();
+            }
+            ByteBuffer data = ByteBuffer.wrap(p.data);
+            audioStart = System.nanoTime();
+            while (!stopped && data.hasRemaining()) {
+                int n = audio.write(data, data.remaining(), AudioTrack.WRITE_NON_BLOCKING);
+                if (n < 0 || System.nanoTime() - audioStart > 2000000000L)
+                    throw new IllegalStateException("Audio output stalled");
+                if (n == 0) Thread.sleep(3);
+                written += n / 4;
+                pcmFrames += n / 4;
+            }
+        }
+    }
+}

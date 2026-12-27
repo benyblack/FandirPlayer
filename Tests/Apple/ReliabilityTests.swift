@@ -81,4 +81,26 @@ final class ReliabilityTests: XCTestCase {
         await q.finishStopping()
         XCTAssertEqual(q.state, .stopped)
     }
+
+    @MainActor
+    func testPredictionHandoffAndSingleSlotStop() async throws {
+        let tuner = LiveTuner(allowSpareConnection: true, muted: true)
+        let first = await tuner.tune(media("h264.ts"))
+        await tuner.prepare(media("hevc.ts"))
+        try await Task.sleep(for: .milliseconds(500))
+        let second = await tuner.tune(media("hevc.ts"))
+        XCTAssertEqual(first?.state, .stopped)
+        XCTAssertEqual(second?.state, .playing)
+        XCTAssertTrue(second === tuner.current)
+        await tuner.stop()
+        XCTAssertNil(tuner.current)
+        XCTAssertEqual(second?.state, .stopped)
+        let single = LiveTuner(muted: true)
+        let a = await single.tune(media("h264.ts"))
+        await single.prepare(media("hevc.ts"))
+        let b = await single.tune(media("hevc.ts"))
+        XCTAssertEqual(a?.state, .stopped)
+        XCTAssertEqual(b?.state, .opening)
+        await single.stop()
+    }
 }

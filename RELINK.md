@@ -27,7 +27,7 @@ The outer checksum covers the tarball. The inner file covers the original kit co
 
 ## Prepare and edit FFmpeg
 
-Use an Apple Silicon Mac with Python 3.9 or newer, Make, and Xcode with the relevant SDKs. For Android TV install Ninja, Android NDK 29.0.14206865 and CMake. The default CMake location is the Android SDK's `cmake/3.22.1/bin/cmake`. Set `ANDROID_NDK_HOME` and `CMAKE` to local paths for other installations. Consult `RELEASE.json` for the versions used for your kit. Use a short working path without spaces.
+Use an Apple Silicon Mac with Python 3.9 or newer, Make, and Xcode with the relevant SDKs. For Android TV install Ninja, Android NDK 29.0.14206865 and CMake. The AAR wrapper also needs JDK 17 or newer and Android SDK platform 36. The default CMake location is the Android SDK's `cmake/3.22.1/bin/cmake`. Set `ANDROID_NDK_HOME` and `CMAKE` to local paths for other installations. Consult `RELEASE.json` for the versions used for your kit. Use a short working path without spaces.
 
 ```sh
 Scripts/ffmpeg.sh --prepare
@@ -57,8 +57,9 @@ For iOS or tvOS, rebuild the consuming Xcode target against this local package. 
 
 ```sh
 Scripts/build-android.sh --relink
+Scripts/android-aar.sh Relinked/arm64-v8a/libfandir.so Relinked/FandirPlayer.aar
 ```
 
-The build produces `Relinked/arm64-v8a/libfandir.so` and links a native reader test against the replacement. Use the resulting library in the consumer's arm64-v8a native library directory, then rebuild and sign the consuming application. This kit ships the native adapter only.
+The build produces `Relinked/arm64-v8a/libfandir.so` and links a native reader test against the replacement. Use the resulting library in the consumer's arm64-v8a native library directory, then rebuild and sign the consuming application. For a Gradle consumer, replace the original Android/FandirPlayer.aar with Relinked/FandirPlayer.aar before rebuilding the application. This contains the same native binary and Java adapter.
 
 Both commands use the original adapter objects, rebuild FFmpeg and run the project's LGPL configuration checks. Start from a fresh extraction when changing SDKs or toolchains. Use the regular build commands without `--relink` to compile the adapter sources against the pinned upstream FFmpeg instead. System SDKs and tools are supplied separately.

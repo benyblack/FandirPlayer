@@ -190,6 +190,7 @@ static int open_source(FPReader *r, const char *source, bool live) {
             if (fp_track_kind(r, i) == FP_PCM) { audio = i; break; }
     }
     if (audio == AVERROR_STREAM_NOT_FOUND) return 0;
+    if (audio < 0) return fail(r, AVERROR_DECODER_NOT_FOUND, "Unsupported audio");
     return fp_select(r, audio, -1);
 }
 
@@ -225,7 +226,7 @@ static int64_t timestamp(FPReader *r, int stream, int64_t pts) {
     return av_sat_sub64(time, r->origin);
 }
 
-static int emit_audio(FPReader *r, FPSample *s) {
+static int emit_audio(FPReader *r, FPSample *s, bool reconfigured) {
     AVFrame *frame = r->frame;
     if (frame->sample_rate <= 0 ||
         frame->nb_samples <= 0 || frame->nb_samples > INT_MAX / 4)
@@ -256,9 +257,9 @@ static int emit_audio(FPReader *r, FPSample *s) {
     output.linesize[0] = frame->nb_samples * 4;
     output.nb_samples = frame->nb_samples;
     int rc = swr_convert_frame(r->resampler, &output, frame);
-    if (rc == AVERROR_INPUT_CHANGED) {
+    if (rc == AVERROR_INPUT_CHANGED && !reconfigured) {
         swr_free(&r->resampler);
-        return emit_audio(r, s);
+        return emit_audio(r, s, true);
     }
     CHECK(rc, "Convert stereo");
     int64_t offset = av_rescale(r->audio_samples, AV_TIME_BASE, r->rate);
@@ -276,7 +277,7 @@ static int read_sample(FPReader *r, FPSample *s) {
         if (r->decoder) {
             int rc = avcodec_receive_frame(r->decoder, r->frame);
             if (rc == 0) {
-                int emitted = emit_audio(r, s);
+                int emitted = emit_audio(r, s, false);
                 if (emitted == 0) continue;
                 return emitted;
             }

@@ -133,3 +133,19 @@ class BenchTests(unittest.TestCase):
                 run("tv", folder, {"url": "https://test.invalid/?key=secret"}, "vlc", Mock(timeout=5, watch=2))
             self.assertEqual(list(folder.iterdir()), [])
             self.assertNotIn("secret", str(sim.call_args_list))
+
+
+class ReliabilityTests(unittest.TestCase):
+    def test_control_requires_recovery_evidence(self):
+        from Benchmark.reliability import validate, validate_switches
+        row = dict(id="reconnect", schema=2, pixelCheck=True, retries=1, status="played",
+                   observedMs=5000, lastVideoMs=4900, lastClockMs=4990, peakQueueBytes=200000, pcmFrames=48000)
+        validate(row)
+        for override in (dict(retries=0), dict(lastVideoMs=3200), dict(pcmFrames=0),
+                         dict(peakQueueBytes=4194305), dict(id="jump"), dict(id="corrupt")):
+            with self.assertRaises(ValueError):
+                validate(dict(row, **override))
+        validate_switches(dict(status="played", switchMs=[100, 200]), 2)
+        for values in ([100, -1], [100], [], [100, 0]):
+            with self.assertRaises(ValueError):
+                validate_switches(dict(status="played", switchMs=values), 2)

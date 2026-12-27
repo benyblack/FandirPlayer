@@ -32,13 +32,17 @@ protocol PictureDecoder: AnyObject {
 final class Video {
     private var backend: PictureDecoder?
     private let live: Bool
-    init(live: Bool = false) { self.live = live }
+    private let softwareAVC: Bool
+    init(live: Bool = false, softwareAVC: Bool = false) {
+        self.live = live
+        self.softwareAVC = softwareAVC
+    }
     var hardware: Bool { backend?.hardware ?? false }
     var deinterlacing: Bool { backend is FieldDecoder }
 
     func decode(_ input: FPSample) throws -> [CMSampleBuffer] {
         if backend == nil {
-            if input.kind == FP_H264 && input.interlaced != 0 {
+            if input.kind == FP_H264 && (input.interlaced != 0 || softwareAVC) {
                 backend = try FieldDecoder()
             } else {
                 // The H.264 decoder reports the reorder delay. Without a trusted

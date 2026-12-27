@@ -32,6 +32,7 @@ int fp_retry_ms(int failures) {
 // Each track has its own epoch. Repair large jumps relative to the expected
 // next sample, retaining ordinary presentation reordering and initial A/V offset.
 int64_t fp_timeline(FPTimeline *t, int64_t pts, int64_t duration) {
+    if (pts < -INT64_C(1000000000000000) || pts > INT64_C(1000000000000000)) return pts;
     if (t->ready && (pts > t->next + 2000000 || pts < t->next - 2000000)) {
         t->correction = t->out - pts;
         t->jumps++;

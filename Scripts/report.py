@@ -11,7 +11,7 @@ from statistics import median
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from Benchmark.dashboard import telemetry, validation
+from Benchmark.dashboard import resource_comparison, telemetry, validation
 
 ENGINES = {"fandir": "FandirPlayer", "vlc": "VLC", "avplayer": "AVPlayer"}
 
@@ -48,7 +48,9 @@ def build_comparison(runs, baseline):
         if old["engine"] != "fandir" or key in seen or key not in runs:
             raise ValueError("Baseline needs one FandirPlayer result per matching source and round")
         new = runs[key]["fandir"]
-        if environment(old) != environment(new) or old.get("gap") != new.get("gap"):
+        if (environment(old) != environment(new) or old.get("gap") != new.get("gap")
+                or old.get("startAt") != new.get("startAt")
+                or bool(old.get("pixelCheck")) != bool(new.get("pixelCheck"))):
             raise ValueError("Baseline and current trial settings differ")
         seen.add(key)
         by_source[key[:3]].append((old, new))
@@ -66,14 +68,15 @@ def build_comparison(runs, baseline):
                 f"<td>{summarize(after)}</td><td>{timing}</td></tr>")
 
     body = "".join(line(escape(k[1]), v) for k, v in by_source.items())
-    body += line("<b>All baseline inputs</b>", [p for group in by_source.values() for p in group])
+    pairs = [p for group in by_source.values() for p in group]
+    body += line("<b>All baseline inputs</b>", pairs)
     return f"""<h2>FandirPlayer before and after</h2>
 <p>Earlier revision {escape(revisions.pop())} ran on the same device model and tvOS version.
 Each build shows successes and median first picture among successes. The last column compares
 medians only where both builds played the same input and round. A negative change means a shorter wait.
 Live content and network conditions varied between runs.</p>
 <aside><table><thead><tr><th>Input</th><th>Earlier</th><th>Current</th><th>Shared starts</th></tr></thead>
-{body}</table></aside>"""
+{body}</table></aside>{resource_comparison(pairs)}"""
 
 
 def controls_panel(rows, current):

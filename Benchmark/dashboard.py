@@ -70,3 +70,45 @@ A forced pause can count as a stall even when playback recovers. Pixel checks ca
 The switch test keeps the process alive and measures teardown through first picture.</p>
 <aside><table><thead><tr><th>Input</th><th>Observation</th><th>Evidence</th><th>Peak memory</th></tr></thead>
 {body}</table></aside>"""
+
+
+def resource_comparison(pairs):
+    """Compare only successful, equivalent trials with complete process telemetry."""
+    groups = {}
+    required = ("cpuPercent", "peakRSSMiB", "decodeMs", "decodedVideo", "hardware", "deinterlacing")
+
+    def path(row):
+        if row["deinterlacing"]:
+            return "Fields"
+        return "Hardware" if row["hardware"] else "Software"
+
+    for previous, current in pairs:
+        if not all(r.get("schema") == 2 and r["status"] == "played"
+                   and all(r.get(k) is not None for k in required) and r["decodedVideo"] > 0
+                   for r in (previous, current)):
+            continue
+        if path(previous) != path(current):
+            continue
+        key = previous["format"].split()[0], path(previous)
+        groups.setdefault(key, []).append((previous, current))
+    if not groups:
+        return ""
+
+    def metric(group, value, digits, unit):
+        old, new = (median(value(r) for r in part) for part in zip(*group))
+        return f"<td>{old:.{digits}f} → {new:.{digits}f} {unit}</td>"
+
+    body = ""
+    for (fmt, decoder), group in sorted(groups.items()):
+        label = "TS" if fmt == "mpegTransportStream" else fmt.upper()
+        body += (f'<tr><td>{escape(label)} · {decoder}<small>{len(group)} matched</small></td>'
+                 + metric(group, lambda r: r["cpuPercent"], 1, "%")
+                 + metric(group, lambda r: r["peakRSSMiB"], 1, "MiB")
+                 + metric(group, lambda r: r["decodeMs"] / r["decodedVideo"], 2, "ms")
+                 + "</tr>")
+    return f"""<h2>FandirPlayer resource use</h2>
+<p>Earlier → current medians for identical inputs and rounds completed on the same decoder path.
+CPU includes the benchmark process. One core at full use is 100%. The last column divides elapsed
+decoder time by decoded pictures for each trial. Short runs include startup overhead.</p>
+<aside><table><thead><tr><th>Path</th><th>CPU</th><th>Peak memory</th><th>Decoder time per picture</th></tr></thead>
+{body}</table></aside>"""

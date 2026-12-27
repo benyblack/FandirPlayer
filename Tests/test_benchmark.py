@@ -69,7 +69,8 @@ class BenchTests(unittest.TestCase):
         self.assertIn("400 → 200 ms", html)
         self.assertIn("-50.0% · 1 shared", html)
         for override in [dict(device="simulator"), dict(tvOS="26"), dict(timeout=20),
-                         dict(gap=1), dict(round=3), dict(engine="vlc"), dict(name="Other")]:
+                         dict(gap=1), dict(round=3), dict(engine="vlc"), dict(name="Other"),
+                         dict(pixelCheck=True), dict(startAt=30)]:
             with self.assertRaises(ValueError):
                 report(rows, baseline=[dict(base[0], **override)])
         with self.assertRaises(ValueError):
@@ -162,3 +163,17 @@ class ReliabilityTests(unittest.TestCase):
         self.assertNotIn("<script>", rendered)
         with self.assertRaises(ValueError):
             validation([row], dict(row, device="other"))
+
+    def test_compare_process_cost_excludes_failures_and_changed_paths(self):
+        from Benchmark.dashboard import resource_comparison
+        sample = dict(schema=2, format="mpegTransportStream", status="played", hardware=False, deinterlacing=True,
+                      peakRSSMiB=100, cpuPercent=25, decodeMs=250, decodedVideo=100)
+        changed = dict(sample, peakRSSMiB=80, cpuPercent=20, decodeMs=200)
+        pairs = [(sample, dict(changed, **bad)) for bad in [
+            dict(decodedVideo=0), dict(deinterlacing=False), dict(status="timeout"),
+            dict(schema=1), dict(hardware=None), dict(cpuPercent=None)]]
+        self.assertEqual(resource_comparison(pairs), "")
+        panel = resource_comparison(pairs + [(sample, changed)])
+        self.assertIn("1 matched", panel)
+        self.assertIn("25.0 → 20.0 %", panel)
+        self.assertIn("2.50 → 2.00 ms", panel)

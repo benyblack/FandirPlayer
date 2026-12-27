@@ -56,9 +56,14 @@ public final class FandirPlayer: ObservableObject {
     public var position: TimeInterval { pipeline.clock.currentTime().seconds }
     public var metrics: PlaybackMetrics { pipeline.snapshot }
 
-    public init(muted: Bool = false, surround: Bool = false) {
+    /// The optional host callback runs on the main actor before the first PCM
+    /// buffer of each format. Configure the active audio route here, before
+    /// the audio renderer starts driving the playback clock.
+    public init(muted: Bool = false, surround: Bool = false,
+                prepareAudioOutput: (@MainActor @Sendable (Int) -> Void)? = nil) {
         displayLayer.videoGravity = .resizeAspect
-        pipeline = Pipeline(renderer: displayLayer.sampleBufferRenderer, muted: muted, surround: surround)
+        pipeline = Pipeline(renderer: displayLayer.sampleBufferRenderer, muted: muted, surround: surround,
+                            prepareAudioOutput: prepareAudioOutput)
     }
 
     deinit { pipeline.cancel() }
@@ -191,6 +196,8 @@ private final class Pipeline: @unchecked Sendable {
     private var decoder = Video()
     private var hevc = false
     private let surround: Bool
+    private let prepareAudioOutput: (@MainActor @Sendable (Int) -> Void)?
+    private var preparedChannels = 0
     private var pcm = PCMBufferFactory()
     private var target = 0.0
     private var stats = PlaybackMetrics()
@@ -206,7 +213,9 @@ private final class Pipeline: @unchecked Sendable {
     private var now: Double { CACurrentMediaTime() }
     var snapshot: PlaybackMetrics { lock.withLock { published } }
 
-    init(renderer: AVSampleBufferVideoRenderer, muted: Bool, surround: Bool) {
+    init(renderer: AVSampleBufferVideoRenderer, muted: Bool, surround: Bool,
+         prepareAudioOutput: (@MainActor @Sendable (Int) -> Void)?) {
+        self.prepareAudioOutput = prepareAudioOutput
         self.surround = surround
         screen = renderer
         audio.isMuted = muted
@@ -301,6 +310,7 @@ private final class Pipeline: @unchecked Sendable {
         canRetry = false
         videoCount = 0
         audioCount = 0
+        preparedChannels = 0
         end = .zero
         videoEnd = .zero
         stats.audioEnd = 0
@@ -426,6 +436,22 @@ private final class Pipeline: @unchecked Sendable {
         }
     }
 
+    private func prepareAudio(channels: Int) throws {
+        guard let prepareAudioOutput, preparedChannels != channels else { return }
+        // Only the serial worker waits. Never hold the pipeline lock across
+        // host code, which may itself stop playback or replace the selection.
+        try DispatchQueue.main.sync {
+            guard lock.withLock({ requested == epoch }) else { throw CancellationError() }
+            prepareAudioOutput(channels)
+        }
+        guard lock.withLock({ requested == epoch }) else { throw CancellationError() }
+        preparedChannels = channels
+        if !audioAttached {
+            clock.addRenderer(audio)
+            audioAttached = true
+        }
+    }
+
     private func consume(_ input: FPSample, listener: @escaping Listener) throws {
         try autoreleasepool {
             if input.kind == FP_TEXT {
@@ -435,6 +461,7 @@ private final class Pipeline: @unchecked Sendable {
                     cues.append((start, start + max(0.1, input.duration.seconds), text))
                 }
             } else if input.kind == FP_PCM {
+                try prepareAudio(channels: Int(input.channels))
                 stats.audioChannels = Int(input.channels)
                 try enqueue(pcm.make(input), video: false, listener: listener)
             } else {
@@ -538,7 +565,7 @@ private final class Pipeline: @unchecked Sendable {
         if target > 0 && fp_seek(reader, Int64(target * 1e6)) < 0 {
             throw PlayerError(String(cString: fp_error(reader)))
         }
-        if !audioAttached && fp_has_audio(reader) != 0 {
+        if prepareAudioOutput == nil && !audioAttached && fp_has_audio(reader) != 0 {
             clock.addRenderer(audio)
             audioAttached = true
         }

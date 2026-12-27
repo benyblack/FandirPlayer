@@ -3,6 +3,37 @@ import XCTest
 
 final class PlaybackTests: XCTestCase {
     @MainActor
+    func testAudioPreparationPrecedesPlaybackAndUsesDecodedLayout() async throws {
+        let url = media("../../.build/controls/eac3.mkv").standardizedFileURL
+        for channels in [6, 2] {
+            var requests: [Int] = []
+            let player = FandirPlayer(muted: true, surround: channels == 6) { requests.append($0) }
+            player.start(url)
+            for _ in 0..<120 {
+                if player.state == .playing && player.position > 0.3 { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertEqual(requests, [channels])
+            XCTAssertEqual(player.metrics.audioChannels, channels)
+            XCTAssertGreaterThan(player.position, 0.3)
+            player.stop()
+            await player.finishStopping()
+        }
+    }
+
+    @MainActor
+    func testStopDuringAudioPreparationCancelsEnqueue() async throws {
+        var current: FandirPlayer?
+        let player = FandirPlayer(muted: true) { _ in current?.stop() }
+        current = player
+        player.start(media("h264.ts"))
+        await player.finishStopping()
+        XCTAssertEqual(player.state, .stopped)
+        XCTAssertEqual(player.metrics.audioFrames, 0)
+        current = nil
+    }
+
+    @MainActor
     func testPauseResumeAndFinish() async throws {
         let player = FandirPlayer(muted: true)
         player.start(media("h264.ts"))

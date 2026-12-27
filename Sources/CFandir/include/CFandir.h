@@ -6,7 +6,7 @@ extern "C" {
 #endif
 
 typedef struct FPReader FPReader;
-enum { FP_H264 = 1, FP_HEVC = 2, FP_PCM = 3 };
+enum { FP_H264 = 1, FP_HEVC = 2, FP_PCM = 3, FP_TEXT = 4 };
 typedef struct {
     int kind;
     int64_t pts_us; // Common timeline. B-frames may arrive out of presentation order.
@@ -19,12 +19,40 @@ typedef struct {
     int reorder_depth; // Decoder-reported presentation delay, zero when unknown.
 } FPSample;
 
+// All policy structs start zeroed. Times in microseconds except retry delay.
+typedef struct {
+    int holds, holding;
+    int64_t jitter_us, target_us;
+} FPBufferPolicy;
+void fp_delivery(FPBufferPolicy *, int64_t wall_us, int64_t video_us, int blocked);
+int fp_hold(FPBufferPolicy *, int playing, int64_t ahead_us, int64_t queued_us,
+            int empty, int full, int closed);
+int fp_retry_ms(int failures);
+typedef struct {
+    int ready, jumps;
+    int64_t next, out, correction;
+} FPTimeline;
+int64_t fp_timeline(FPTimeline *, int64_t pts, int64_t duration);
+
 // One owner thread per reader. Only cancel is safe to call concurrently.
 // Open once with an absolute file path or HTTP(S) URL. Destroy even on failure.
 FPReader *fp_create(void);
 int fp_open(FPReader *reader, const char *source);
 // A shorter probe budget is opt-in. Files retain the full analysis window.
 int fp_open_live(FPReader *reader, const char *source);
+int fp_video_width(const FPReader *);
+int fp_video_height(const FPReader *);
+int64_t fp_duration_us(const FPReader *);
+int fp_discontinuities(const FPReader *);
+int fp_corrupt_packets(const FPReader *);
+int fp_retryable(const FPReader *);
+// Select streams after open, before reading. Text returned as UTF-8 bytes.
+int fp_stream_count(const FPReader *);
+int fp_track_kind(const FPReader *, int index);
+const char *fp_language(const FPReader *, int index);
+int fp_audio_index(const FPReader *);
+int fp_select(FPReader *, int audio, int subtitle);
+int fp_seek(FPReader *, int64_t us);
 int fp_has_audio(const FPReader *reader);
 // 1 = sample, 0 = end of stream, negative = error. Video is Annex B.
 int fp_read(FPReader *reader, FPSample *sample);

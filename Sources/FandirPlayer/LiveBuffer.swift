@@ -10,18 +10,16 @@ struct LivePolicy {
     static let maxVideoSeconds = 1.5
     static let prerollSeconds = 0.06
     static let maxAudioPreroll = 48
-    private(set) var recoveries = 0
-    private(set) var buffering = false
-    var recoverySeconds: Double { min(0.9, Double(recoveries) * 0.30) }
+    private var policy = FPBufferPolicy()
+    var recoveries: Int { Int(policy.holds) }
+    var buffering: Bool { policy.holding != 0 }
+    var recoverySeconds: Double { Double(policy.target_us) / 1e6 }
 
     mutating func update(running: Bool, videoAhead: Double, input: LiveBuffer.Level) -> Bool {
-        if buffering {
-            if input.closed || input.full || input.seconds >= recoverySeconds { buffering = false }
-        } else if running && input.empty && !input.closed && videoAhead <= 0.015 {
-            recoveries += 1
-            buffering = true
-        }
-        return buffering
+        policy.jitter_us = input.jitter
+        let ahead = videoAhead.isFinite ? Int64(min(60, max(-60, videoAhead)) * 1e6) : 0
+        return fp_hold(&policy, running ? 1 : 0, ahead, Int64(input.seconds * 1e6),
+                       input.empty ? 1 : 0, input.full ? 1 : 0, input.closed ? 1 : 0) != 0
     }
 }
 
@@ -32,7 +30,7 @@ struct OwnedSample {
     private let bytes: Data
     var count: Int { bytes.count }
     var videoDuration: Double {
-        metadata.kind == FP_PCM ? 0 : Double(max(0, metadata.duration_us)) / 1_000_000
+        metadata.kind == FP_PCM || metadata.kind == FP_TEXT ? 0 : Double(max(0, metadata.duration_us)) / 1_000_000
     }
 
     init(_ input: FPSample) throws {
@@ -59,6 +57,10 @@ final class LiveBuffer: @unchecked Sendable {
     struct Level {
         let seconds: Double
         let full, empty, closed: Bool
+        var jitter: Int64 = 0
+        var bytes = 0
+        var corrupt = 0
+        var jumps = 0
     }
 
     private let reader: OpaquePointer
@@ -68,6 +70,11 @@ final class LiveBuffer: @unchecked Sendable {
     private var bytes = 0
     private var duration = 0.0
     private var blocked = false
+    private var delivery = FPBufferPolicy()
+    private var lastVideo = ProcessInfo.processInfo.systemUptime
+    private var backpressure = false
+    private var corrupt = 0
+    private var jumps = 0
     private var closed = false
     private var cancelled = false
     private var failure: PlayerError?
@@ -109,11 +116,20 @@ final class LiveBuffer: @unchecked Sendable {
         defer { condition.unlock() }
         while !cancelled && (full || bytes + sample.count > LivePolicy.maxBytes) {
             blocked = true
+            backpressure = true
             condition.broadcast()
             condition.wait()
         }
         blocked = false
         guard !cancelled else { return false }
+        if sample.videoDuration > 0 {
+            let now = ProcessInfo.processInfo.systemUptime
+            fp_delivery(&delivery, Int64((now - lastVideo) * 1e6), Int64(sample.videoDuration * 1e6), backpressure ? 1 : 0)
+            lastVideo = now
+            backpressure = false
+        }
+        corrupt = Int(fp_corrupt_packets(reader))
+        jumps = Int(fp_discontinuities(reader))
         packets.append(sample)
         bytes += sample.count
         duration += sample.videoDuration
@@ -136,7 +152,8 @@ final class LiveBuffer: @unchecked Sendable {
     func next(hold: (Level) -> Bool) throws -> Read {
         condition.lock()
         defer { condition.unlock() }
-        let level = Level(seconds: duration, full: full || blocked, empty: packets.isEmpty, closed: closed)
+        let level = Level(seconds: duration, full: full || blocked, empty: packets.isEmpty, closed: closed,
+                          jitter: delivery.jitter_us, bytes: bytes, corrupt: corrupt, jumps: jumps)
         let holding = hold(level)
         if packets.isEmpty && closed {
             if let failure { throw failure }

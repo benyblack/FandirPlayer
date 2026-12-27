@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from Benchmark.emby import movies
-from Benchmark.device import identify, run_tv
+from Benchmark.device import identify, run_tv, trial_request
 
 LAB = ROOT / ".build/benchmark"
 BUNDLE = "dev.fandir.player.benchmark"
@@ -35,11 +35,10 @@ def run(device, cache, source, engine, args):
     temp = cache / "trial.tmp"
     result.unlink(missing_ok=True)
     try:
-        temp.write_text(json.dumps(dict(engine=engine, url=source["url"], live=source.get("isLive", False),
-                                        verifyMotion=source.get("verifyMotion", False), timeout=args.timeout, watch=args.watch)))
+        temp.write_text(json.dumps(trial_request(source, engine, args)))
         temp.replace(request)
         sim("launch", "--terminate-running-process", device, BUNDLE)
-        until = time.monotonic() + args.timeout + args.watch + 6
+        until = time.monotonic() + (args.timeout + args.watch + 2) * (1 + source.get("switches", 0)) + 6
         while time.monotonic() < until:
             if result.exists():
                 return json.loads(result.read_text())
@@ -78,10 +77,12 @@ def main():
     ap.add_argument("--timeout", type=float, default=10)
     ap.add_argument("--watch", type=float, default=5)
     ap.add_argument("--gap", type=float, default=4)
+    ap.add_argument("--switches", type=int, default=0, help="Fandir-only warm process channel changes")
+    ap.add_argument("--motion", action="store_true", help="Sample changed pixels in FandirPlayer")
     args = ap.parse_args()
     if not all(math.isfinite(x) for x in (args.timeout, args.watch, args.gap)):
         ap.error("Trial settings must be finite")
-    if args.first_round < 1 or args.rounds < 1 or args.timeout < 1 or args.watch < 2 or args.gap < 0:
+    if args.first_round < 1 or args.rounds < 1 or args.timeout < 1 or args.watch < (0.25 if args.switches else 2) or args.gap < 0:
         ap.error("Invalid trial settings")
     if bool(args.suite) == bool(args.emby):
         ap.error("Choose either a local suite or --emby")
@@ -107,6 +108,16 @@ def main():
             ap.error("Provide safe source labels without URLs or keys")
         if urlparse(src["url"]).scheme not in ("http", "https"):
             ap.error("Only HTTP(S) sources are supported")
+        for field in ("switches", "channels"):
+            src.pop(field, None)
+        if args.motion:
+            src["verifyMotion"] = True
+    if args.switches:
+        if not (1 <= args.switches <= 1000 and args.fandir_only and len(sources) >= 2
+                and all(s.get("isLive") for s in sources)):
+            ap.error("Use --fandir-only and at least two live sources with 1 to 1000 switches")
+        sources = [dict(sources[0], id="switch", description="Channel switching", kindHint="switch",
+                        channels=[s["url"] for s in sources], switches=args.switches)]
     LAB.mkdir(parents=True, exist_ok=True)
     lock = (LAB / "run.lock").open("a")
     try:

@@ -88,7 +88,7 @@ def collect(kit, revision, archive, digest, env):
             product = kit / "Vendor/CFandir.xcframework" / APPLE[sdk][0] / "libCFandir.a"
             platform = output(kit, "xcrun", "--sdk", sdk, "--show-sdk-version")
         suffix = ".c.o" if sdk == "android" else ".o"
-        require(sorted(p.name for p in objects) == ["Fields" + suffix, "Reader" + suffix],
+        require(sorted(p.name for p in objects) == ["Fields" + suffix, "Policy" + suffix, "Reader" + suffix],
                 f"Unexpected wrapper objects for {sdk}")
         for obj in objects:
             shutil.copyfile(obj, target / obj.name)

@@ -40,7 +40,7 @@ func buffer(_ bytes: UnsafeRawBufferPointer, format: CMFormatDescription,
 struct Stereo {
     private var format: CMAudioFormatDescription?
     mutating func make(_ input: FPSample) throws -> CMSampleBuffer {
-        if format == nil {
+        if format == nil || format?.audioStreamBasicDescription?.mSampleRate != Double(input.sample_rate) {
             var stream = AudioStreamBasicDescription(mSampleRate: Double(input.sample_rate),
                 mFormatID: kAudioFormatLinearPCM, mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
                 mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 2,

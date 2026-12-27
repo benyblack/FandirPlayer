@@ -66,7 +66,7 @@ final class LiveTests: XCTestCase {
         }
         let player = FandirPlayer(muted: true)
         defer { player.stop() }
-        player.start(try XCTUnwrap(URL(string: source)), mode: .live)
+        player.start(try XCTUnwrap(URL(string: source)), mode: .live, reconnectOnEOF: false)
         var heldAt: Double?
         var resumed = false
         for _ in 0..<260 {

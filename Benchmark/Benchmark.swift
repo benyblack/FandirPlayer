@@ -12,10 +12,22 @@ struct Trial: Decodable {
     let watch: Double
     let live: Bool?
     let verifyMotion: Bool?
+    let switches: Int?
+    let channels: [URL]?
+    let finite: Bool?
 }
 
 struct Result: Encodable {
+    let schema = 2
     var status = "timeout"
+    var initialRSSMiB = 0, peakRSSMiB = 0, finalRSSMiB = 0
+    var cpuPercent: Double?
+    var retries: Int?, jumps: Int?, corruptPackets: Int?, peakQueueBytes: Int?
+    var holdMs: Int?, decodedVideo: Int?, lateFrames: Int?, decodeMs: Int?
+    var pcmFrames: Int?, maxAudioGapMs: Int?, maxEnqueueSkewMs: Int?
+    var switchMs: [Int]?
+    var failures: Int?
+    var checkpoints: [Checkpoint] = []
     var appRevision = Bundle.main.object(forInfoDictionaryKey: "FPRevision") as? String
     var pixelCheck: Bool?
     var pictureMs: Int?
@@ -31,6 +43,29 @@ struct Result: Encodable {
     var deinterlacing: Bool?
     var rebuffers: Int?
     var error: String?
+}
+
+struct Checkpoint: Encodable {
+    let elapsedMs: Int, rssMiB: Int, updates: Int, rebuffers: Int
+    let cpuPercent: Double
+}
+
+private func residentMiB() -> Int {
+    var info = mach_task_basic_info()
+    var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / MemoryLayout<integer_t>.size)
+    let status = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+        }
+    }
+    return status == KERN_SUCCESS ? Int(info.resident_size / 1048576) : 0
+}
+
+private func cpuSeconds() -> Double {
+    var usage = rusage()
+    guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+    return Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
+         + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6
 }
 
 @main
@@ -92,7 +127,12 @@ final class Bench: UIViewController {
         }
         try? FileManager.default.removeItem(at: input)
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        let result = await measure(trial)
+        let result: Result
+        if let n = trial.switches, n > 0, let channels = trial.channels, channels.count >= 2 {
+            result = await switchChannels(trial, count: n, channels: channels)
+        } else {
+            result = await measure(trial)
+        }
         // The host terminates the isolated process before starting the next trial.
         titleLabel.text = "  \(trial.engine.rawValue)   •   \(result.status)"
         if command, let data = try? JSONEncoder().encode(result) {
@@ -107,6 +147,45 @@ final class Bench: UIViewController {
         vlc?.stop()
     }
 
+    // Keep the process and window alive. Include teardown of the previous
+    // session in switch latency. A failed tune is -1 and stays in the sample.
+    private func switchChannels(_ trial: Trial, count: Int, channels: [URL]) async -> Result {
+        var summary = Result()
+        let start = CACurrentMediaTime(), cpu = cpuSeconds()
+        summary.initialRSSMiB = residentMiB()
+        var samples = [Int]()
+        for i in 0...count {
+            let at = CACurrentMediaTime()
+            if let p = fandir {
+                p.stop()
+                await p.finishStopping()
+                p.displayLayer.removeFromSuperlayer()
+                fandir = nil
+            }
+            previous = nil
+            lastPattern = nil
+            let teardown = Int((CACurrentMediaTime() - at) * 1000)
+            let channel = Trial(engine: .fandir, url: channels[i % channels.count], timeout: trial.timeout,
+                                watch: trial.watch, live: true, verifyMotion: trial.verifyMotion,
+                                switches: nil, channels: nil, finite: trial.finite)
+            let result = await measure(channel)
+            if i == 0 { summary.pictureMs = result.pictureMs }
+            else { samples.append(result.status == "played" ? teardown + (result.pictureMs ?? 0) : -1) }
+            summary.peakRSSMiB = max(summary.peakRSSMiB, result.peakRSSMiB)
+            if i % 10 == 0 {
+                summary.checkpoints.append(Checkpoint(elapsedMs: Int((CACurrentMediaTime() - start) * 1000),
+                    rssMiB: residentMiB(), updates: i, rebuffers: result.rebuffers ?? 0, cpuPercent: result.cpuPercent ?? 0))
+            }
+        }
+        summary.switchMs = samples
+        summary.failures = samples.filter { $0 < 0 }.count
+        summary.status = summary.failures == 0 && summary.pictureMs != nil ? "played" : "failed"
+        summary.finalRSSMiB = residentMiB()
+        summary.observedMs = Int((CACurrentMediaTime() - start) * 1000)
+        summary.cpuPercent = 100 * (cpuSeconds() - cpu) / (CACurrentMediaTime() - start)
+        return summary
+    }
+
     private func load(_ trial: Trial) {
         switch trial.engine {
         case .fandir:
@@ -114,7 +193,7 @@ final class Bench: UIViewController {
             p.displayLayer.frame = surface.bounds
             surface.layer.addSublayer(p.displayLayer)
             fandir = p
-            p.start(trial.url, mode: trial.live == true ? .live : .onDemand)
+            p.start(trial.url, mode: trial.live == true ? .live : .onDemand, reconnectOnEOF: trial.finite != true)
         case .avplayer:
             let item = AVPlayerItem(url: trial.url)
             let tap = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
@@ -212,6 +291,10 @@ final class Bench: UIViewController {
         let verifyMotion = trial.verifyMotion == true && trial.engine == .fandir
         if verifyMotion { result.pixelCheck = true }
         let start = CACurrentMediaTime()
+        let cpu = cpuSeconds()
+        result.initialRSSMiB = residentMiB()
+        result.peakRSSMiB = result.initialRSSMiB
+        var nextSample = 0, nextCheckpoint = 60000
         load(trial)
         var lastPicture: Int?
         var lastClock: Int?
@@ -222,6 +305,19 @@ final class Bench: UIViewController {
             let s = sample(verifyMotion: verifyMotion)
             let ms = Int((CACurrentMediaTime() - start) * 1000)
             result.observedMs = ms
+            if ms >= nextSample {
+                nextSample = ms + 500
+                let rss = residentMiB()
+                result.peakRSSMiB = max(result.peakRSSMiB, rss)
+                if ms >= nextCheckpoint {
+                    nextCheckpoint += 60000
+                    result.checkpoints.append(Checkpoint(elapsedMs: ms, rssMiB: rss, updates: result.updates,
+                        rebuffers: fandir?.rebufferCount ?? 0, cpuPercent: 100 * (cpuSeconds() - cpu) / (CACurrentMediaTime() - start)))
+                }
+                if let m = fandir?.metrics, m.audioEnd > 0, m.videoEnd > 0 {
+                    result.maxEnqueueSkewMs = max(result.maxEnqueueSkewMs ?? 0, Int(abs(m.videoEnd - m.audioEnd) * 1000))
+                }
+            }
             if let error = s.error {
                 result.status = "failed"
                 result.error = error
@@ -252,9 +348,23 @@ final class Bench: UIViewController {
                 break
             }
         }
+        result.finalRSSMiB = residentMiB()
+        result.peakRSSMiB = max(result.peakRSSMiB, result.finalRSSMiB)
+        result.cpuPercent = 100 * (cpuSeconds() - cpu) / (CACurrentMediaTime() - start)
         result.lastVideoMs = lastPicture
         result.lastClockMs = lastClock
-        if let p = fandir, result.pictureMs != nil {
+        if let p = fandir {
+            let m = p.metrics
+            result.retries = m.retries
+            result.jumps = m.jumps
+            result.corruptPackets = m.corruptPackets
+            result.holdMs = Int(m.holdSeconds * 1000)
+            result.decodedVideo = m.videoFrames + m.lateFrames
+            result.lateFrames = m.lateFrames
+            result.decodeMs = Int(m.decodeSeconds * 1000)
+            result.pcmFrames = m.audioFrames
+            result.maxAudioGapMs = Int(m.maxAudioGap * 1000)
+            result.peakQueueBytes = m.peakQueueBytes
             result.hardware = p.hardwareDecoding
             result.deinterlacing = p.deinterlacing
             result.rebuffers = p.rebufferCount

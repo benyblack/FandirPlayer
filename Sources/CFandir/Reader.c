@@ -8,6 +8,7 @@
 #include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
+#include <libavutil/time.h>
 #include <libswresample/swresample.h>
 
 struct FPReader {
@@ -20,7 +21,10 @@ struct FPReader {
     AVFrame *frame;
     uint8_t *pcm;
     int video, audio, kind, rate;
-    bool draining;
+    bool draining, live, retryable, local, secure, opened;
+    int subtitle, corrupt;
+    int64_t deadline;
+    FPTimeline timelines[2];
     int64_t origin;
     int64_t audio_anchor_us, audio_samples;
     bool audio_anchored;
@@ -28,6 +32,10 @@ struct FPReader {
 };
 
 static int fail(FPReader *r, int code, const char *context) {
+    r->retryable = r->live && !r->local &&
+        (code == AVERROR(EIO) || code == AVERROR(ECONNRESET) || code == AVERROR(EPIPE) ||
+         code == AVERROR(ETIMEDOUT) || code == AVERROR(ECONNREFUSED) || code == AVERROR_EXIT ||
+         code == AVERROR_HTTP_SERVER_ERROR || code == AVERROR_EOF || code == AVERROR_INVALIDDATA);
     char detail[AV_ERROR_MAX_STRING_SIZE] = {0};
     av_strerror(code, detail, sizeof(detail));
     snprintf(r->error, sizeof(r->error), "%s (%s)", context, detail);
@@ -38,14 +46,14 @@ static int fail(FPReader *r, int code, const char *context) {
 
 static int interrupted(void *context) {
     FPReader *r = context;
-    return atomic_load(&r->cancelled);
+    return atomic_load(&r->cancelled) || (r->deadline && av_gettime_relative() > r->deadline);
 }
 
 FPReader *fp_create(void) {
     FPReader *r = calloc(1, sizeof(*r));
     if (r) {
         atomic_init(&r->cancelled, false);
-        r->audio = r->video = -1;
+        r->subtitle = r->audio = r->video = -1;
     }
     return r;
 }
@@ -66,16 +74,81 @@ void fp_destroy(FPReader *r) {
     free(r);
 }
 
+int fp_video_width(const FPReader *r) { return r->format->streams[r->video]->codecpar->width; }
+int fp_video_height(const FPReader *r) { return r->format->streams[r->video]->codecpar->height; }
+int64_t fp_duration_us(const FPReader *r) { return r->format->duration; }
+int fp_discontinuities(const FPReader *r) { return r->timelines[0].jumps + r->timelines[1].jumps; }
+int fp_corrupt_packets(const FPReader *r) { return r->corrupt; }
+int fp_retryable(const FPReader *r) { return r->retryable; }
+int fp_stream_count(const FPReader *r) { return (int)r->format->nb_streams; }
+int fp_audio_index(const FPReader *r) { return r->audio; }
+
+int fp_track_kind(const FPReader *r, int index) {
+    if (index < 0 || index >= fp_stream_count(r)) return 0;
+    AVCodecParameters *par = r->format->streams[index]->codecpar;
+    if (par->codec_type == AVMEDIA_TYPE_AUDIO && avcodec_find_decoder(par->codec_id)) return FP_PCM;
+    if (par->codec_id == AV_CODEC_ID_SUBRIP || par->codec_id == AV_CODEC_ID_WEBVTT ||
+        par->codec_id == AV_CODEC_ID_TEXT || par->codec_id == AV_CODEC_ID_MOV_TEXT) return FP_TEXT;
+    return 0;
+}
+
+const char *fp_language(const FPReader *r, int index) {
+    if (!fp_track_kind(r, index)) return NULL;
+    const AVDictionaryEntry *e = av_dict_get(r->format->streams[index]->metadata, "language", NULL, 0);
+    return e ? e->value : "und";
+}
+
+int fp_seek(FPReader *r, int64_t us) {
+    if (us < 0 || r->live) return fail(r, AVERROR(EINVAL), "Invalid seek");
+    int64_t start = r->origin == AV_NOPTS_VALUE ? 0 : r->origin;
+    int64_t target = av_sat_add64(start, us);
+    r->deadline = av_gettime_relative() + 15000000;
+    CHECK(avformat_seek_file(r->format, -1, INT64_MIN, target, target, 0), "Seek");
+    av_bsf_flush(r->filter);
+    if (r->decoder) avcodec_flush_buffers(r->decoder);
+    swr_free(&r->resampler);
+    r->draining = r->audio_anchored = false;
+    return 0;
+}
+
+// Enforce the input's protocol boundary for every HLS child request too.
+static int open_io(AVFormatContext *f, AVIOContext **pb, const char *url, int flags, AVDictionary **options) {
+    FPReader *r = f->opaque;
+    if (!r || (flags & AVIO_FLAG_WRITE)) return AVERROR(EACCES);
+    if (r->local) {
+        if (r->opened || url[0] != '/') return AVERROR(EACCES);
+    } else if (strncmp(url, "https://", 8) && (r->secure || strncmp(url, "http://", 7))) {
+        return AVERROR(EACCES);
+    }
+    r->opened = true;
+    AVDictionary *opts = NULL;
+    if (options) av_dict_copy(&opts, *options, 0);
+    av_dict_set(&opts, "tls_verify", "1", 0);
+    av_dict_set(&opts, "rw_timeout", "10000000", 0);
+    av_dict_set(&opts, "protocol_whitelist", r->local ? "file" :
+                (r->secure ? "https,tls,tcp" : "http,https,tls,tcp"), 0);
+    int rc = avio_open2(pb, url, flags, &f->interrupt_callback, &opts);
+    if (options) { av_dict_free(options); *options = opts; }
+    else av_dict_free(&opts);
+    return rc;
+}
+
 static int open_source(FPReader *r, const char *source, bool live) {
     if (!source || r->packet) return fail(r, AVERROR(EINVAL), "Invalid input");
     bool local = source[0] == '/';
     bool https = !strncmp(source, "https://", 8);
     if (!local && !https && strncmp(source, "http://", 7))
         return fail(r, AVERROR(EINVAL), "Unsupported URL scheme");
+    r->local = local;
+    r->live = live;
+    r->secure = https;
+    r->deadline = av_gettime_relative() + 15000000;
     r->format = avformat_alloc_context();
     r->packet = av_packet_alloc();
     r->frame = av_frame_alloc();
     if (!r->format || !r->packet || !r->frame) return fail(r, AVERROR(ENOMEM), "Allocate reader");
+    r->format->opaque = r;
+    r->format->io_open = open_io;
     r->format->interrupt_callback = (AVIOInterruptCB){interrupted, r};
     AVDictionary *options = NULL;
     av_dict_set(&options, "protocol_whitelist", local ? "file" :
@@ -111,9 +184,27 @@ static int open_source(FPReader *r, const char *source, bool live) {
     CHECK(avcodec_parameters_copy(r->filter->par_in, video->codecpar), "Read video format");
     r->filter->time_base_in = video->time_base;
     CHECK(av_bsf_init(r->filter), "Initialize video filter");
-    r->audio = av_find_best_stream(f, AVMEDIA_TYPE_AUDIO, -1, r->video, NULL, 0);
-    if (r->audio == AVERROR_STREAM_NOT_FOUND) return 0;
-    CHECK(r->audio, "Find audio");
+    int audio = av_find_best_stream(f, AVMEDIA_TYPE_AUDIO, -1, r->video, NULL, 0);
+    if (fp_track_kind(r, audio) != FP_PCM) {
+        for (int i = 0; i < fp_stream_count(r); i++)
+            if (fp_track_kind(r, i) == FP_PCM) { audio = i; break; }
+    }
+    if (audio == AVERROR_STREAM_NOT_FOUND) return 0;
+    return fp_select(r, audio, -1);
+}
+
+int fp_select(FPReader *r, int index, int subtitle) {
+    if ((index != -1 && fp_track_kind(r, index) != FP_PCM) ||
+        (subtitle != -1 && fp_track_kind(r, subtitle) != FP_TEXT))
+        return fail(r, AVERROR(EINVAL), "Unsupported audio or subtitle");
+    AVFormatContext *f = r->format;
+    r->subtitle = subtitle;
+    if (r->audio == index) return 0;
+    avcodec_free_context(&r->decoder);
+    swr_free(&r->resampler);
+    r->audio_anchored = false;
+    r->audio = index;
+    if (index == -1) return 0;
     AVStream *audio = f->streams[r->audio];
     const AVCodec *codec = avcodec_find_decoder(audio->codecpar->codec_id);
     if (!codec) return fail(r, AVERROR_DECODER_NOT_FOUND, "Unsupported audio");
@@ -147,6 +238,7 @@ static int emit_audio(FPReader *r, FPSample *s) {
         r->audio_anchored = true;
     }
     if (!r->audio_anchored) return 0;
+    if (r->rate && r->rate != frame->sample_rate) swr_free(&r->resampler);
     if (!r->resampler) {
         AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
         r->rate = frame->sample_rate;
@@ -163,7 +255,12 @@ static int emit_audio(FPReader *r, FPSample *s) {
     output.extended_data = output.data;
     output.linesize[0] = frame->nb_samples * 4;
     output.nb_samples = frame->nb_samples;
-    CHECK(swr_convert_frame(r->resampler, &output, frame), "Convert stereo");
+    int rc = swr_convert_frame(r->resampler, &output, frame);
+    if (rc == AVERROR_INPUT_CHANGED) {
+        swr_free(&r->resampler);
+        return emit_audio(r, s);
+    }
+    CHECK(rc, "Convert stereo");
     int64_t offset = av_rescale(r->audio_samples, AV_TIME_BASE, r->rate);
     r->audio_samples += output.nb_samples;
     *s = (FPSample){ .kind = FP_PCM, .data = r->pcm, .size = output.nb_samples * 4,
@@ -172,7 +269,8 @@ static int emit_audio(FPReader *r, FPSample *s) {
     return 1;
 }
 
-int fp_read(FPReader *r, FPSample *s) {
+static int read_sample(FPReader *r, FPSample *s) {
+    r->deadline = av_gettime_relative() + 12000000;
     AVPacket *p = r->packet;
     while (!interrupted(r)) {
         if (r->decoder) {
@@ -194,8 +292,26 @@ int fp_read(FPReader *r, FPSample *s) {
             continue;
         }
         CHECK(rc, "Read stream");
+        if (p->flags & AV_PKT_FLAG_CORRUPT) {
+            r->corrupt++;
+            continue;
+        }
+        if (p->stream_index == r->subtitle) {
+            if (p->pts == AV_NOPTS_VALUE || p->size <= 0 || p->size > 65536) continue;
+            AVStream *st = r->format->streams[r->subtitle];
+            int offset = st->codecpar->codec_id == AV_CODEC_ID_MOV_TEXT ? 2 : 0;
+            if (p->size <= offset) continue;
+            int length = offset ? (p->data[0] << 8) + p->data[1] : p->size;
+            if (length <= 0 || length > p->size - offset) continue;
+            *s = (FPSample){ .kind = FP_TEXT, .data = p->data + offset, .size = length,
+                .pts_us = timestamp(r, r->subtitle, p->pts),
+                .duration_us = av_rescale_q(p->duration, st->time_base, AV_TIME_BASE_Q) };
+            return 1;
+        }
         if (p->stream_index == r->audio) {
-            CHECK(avcodec_send_packet(r->decoder, p), "Submit audio");
+            int sent = avcodec_send_packet(r->decoder, p);
+            if (sent == AVERROR_INVALIDDATA && r->live) { r->corrupt++; continue; }
+            CHECK(sent, "Submit audio");
         } else if (p->stream_index == r->video) {
             if (p->pts == AV_NOPTS_VALUE) continue;
             // Each mp4toannexb filter returns exactly one access unit per input.
@@ -211,4 +327,15 @@ int fp_read(FPReader *r, FPSample *s) {
         }
     }
     return fail(r, AVERROR_EXIT, "Cancelled");
+}
+
+
+int fp_read(FPReader *r, FPSample *s) {
+    int result = read_sample(r, s);
+    if (result > 0 && s->kind != FP_TEXT) {
+        if (s->pts_us < -INT64_C(1000000000000000) || s->pts_us > INT64_C(1000000000000000))
+            return fail(r, AVERROR_INVALIDDATA, "Invalid timestamp");
+        if (r->live) s->pts_us = fp_timeline(&r->timelines[s->kind == FP_PCM], s->pts_us, s->duration_us);
+    }
+    return result;
 }

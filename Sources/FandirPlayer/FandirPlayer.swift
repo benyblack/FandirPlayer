@@ -2,23 +2,57 @@ import AVFoundation
 import CFandir
 import Combine
 
-/// One player per load. Attach displayLayer before starting, then stop before replacing it.
-/// The host app owns audio session policy and background handling.
+public struct PlaybackMetrics: Sendable {
+    public internal(set) var videoFrames = 0, lateFrames = 0, audioFrames = 0
+    public internal(set) var retries = 0, holds = 0, jumps = 0, corruptPackets = 0
+    public internal(set) var queueBytes = 0, peakQueueBytes = 0
+    public internal(set) var queueSeconds = 0.0, recoveryTarget = 0.0
+    public internal(set) var holdSeconds = 0.0, decodeSeconds = 0.0
+    public internal(set) var audioEnd = 0.0, videoEnd = 0.0
+    public internal(set) var maxAudioGap = 0.0
+}
+
+public struct MediaTrack: Identifiable, Equatable, Sendable {
+    public enum Kind: Sendable { case audio, subtitle }
+    public let id: Int
+    public let kind: Kind
+    public let language: String
+}
+
+private struct Selection: Sendable {
+    var position = 0.0
+    var audio: Int?
+    var subtitle: Int?
+}
+
+/// One player per URL. The host owns the audio session and interruption policy.
 @MainActor
 public final class FandirPlayer: ObservableObject {
     public enum Mode: Sendable { case onDemand, live }
     public enum State: Equatable, Sendable {
-        case idle, opening, playing, paused, ended, stopped, failed(String)
+        case idle, opening, playing, paused, buffering, recovering, seeking, ended, stopped, failed(String)
     }
 
     @Published public private(set) var state: State = .idle
     @Published public private(set) var hardwareDecoding = false
     @Published public private(set) var deinterlacing = false
+    @Published public private(set) var tracks: [MediaTrack] = []
+    @Published public private(set) var duration: Double?
+    @Published public private(set) var audioTrack: Int?
+    @Published public private(set) var subtitleTrack: Int?
+    @Published public private(set) var subtitle: String?
     @Published public private(set) var isBuffering = false
     @Published public private(set) var rebufferCount = 0
     public let displayLayer = AVSampleBufferDisplayLayer()
     private let pipeline: Pipeline
+    private var generation = 0
+    private var live = false
+    private var source = ""
+    private var continuous = false
+    private var wantsPause = false
+    private var activeState: State = .idle
     public var position: TimeInterval { pipeline.clock.currentTime().seconds }
+    public var metrics: PlaybackMetrics { pipeline.snapshot }
 
     public init(muted: Bool = false) {
         displayLayer.videoGravity = .resizeAspect
@@ -27,69 +61,132 @@ public final class FandirPlayer: ObservableObject {
 
     deinit { pipeline.cancel() }
 
-    public func start(_ url: URL, mode: Mode = .onDemand) {
+    public func start(_ url: URL, mode: Mode = .onDemand, reconnectOnEOF: Bool = true) {
         guard state == .idle else { return }
-        state = .opening
-        let source = url.isFileURL ? url.path : url.absoluteString
-        pipeline.start(source, live: mode == .live) { [weak self] event in
-            guard let self, self.state != .stopped else { return }
-            self.isBuffering = false
+        source = url.isFileURL ? url.path : url.absoluteString
+        live = mode == .live
+        continuous = live && !url.isFileURL && reconnectOnEOF
+        load(Selection(), state: .opening)
+    }
+
+    private func load(_ selection: Selection, state initial: State) {
+        generation += 1
+        let current = generation
+        activeState = initial
+        state = initial
+        isBuffering = false
+        subtitle = nil
+        subtitleTrack = selection.subtitle
+        pipeline.start(source, live: live, continuous: continuous, selection: selection,
+                       generation: current, paused: wantsPause) { [weak self] event in
+            guard let self, self.generation == current else { return }
             switch event {
+            case .tracks(let tracks, let duration, let selected):
+                self.tracks = tracks
+                self.duration = duration
+                self.audioTrack = selected
+                return
+            case .cue(let text): self.subtitle = text; return
             case .started(let hardware, let fields):
                 self.deinterlacing = fields
                 self.hardwareDecoding = hardware
-                self.state = .playing
+                self.activeState = .playing
             case .buffering(let waiting, let count):
-                self.isBuffering = waiting
                 self.rebufferCount = count
-            case .finished: self.state = .ended
-            case .failed(let reason): self.state = .failed(reason)
+                self.activeState = waiting ? .buffering : .playing
+            case .recovering: self.activeState = .recovering
+            case .finished: self.activeState = .ended
+            case .failed(let reason): self.activeState = .failed(reason)
             }
+            self.isBuffering = self.activeState == .buffering || self.activeState == .recovering
+            if case .failed = self.activeState { self.wantsPause = false }
+            if self.activeState == .ended { self.wantsPause = false }
+            self.state = self.wantsPause ? .paused : self.activeState
         }
     }
 
+    private var loaded: Bool {
+        switch state {
+        case .playing, .buffering, .paused, .seeking, .ended: true
+        default: false
+        }
+    }
+
+    public func seek(to seconds: Double) {
+        guard loaded, !live, seconds.isFinite, seconds >= 0, seconds < (duration ?? 1e9) else { return }
+        load(Selection(position: seconds, audio: audioTrack, subtitle: subtitleTrack), state: .seeking)
+    }
+
+    public func selectAudio(_ id: Int) {
+        guard loaded, tracks.contains(where: { $0.id == id && $0.kind == .audio }) else { return }
+        load(Selection(position: live ? 0 : max(0, position), audio: id, subtitle: subtitleTrack), state: .seeking)
+    }
+
+    public func selectSubtitle(_ id: Int?) {
+        guard loaded, id == nil || tracks.contains(where: { $0.id == id && $0.kind == .subtitle }) else { return }
+        load(Selection(position: live ? 0 : max(0, position), audio: audioTrack, subtitle: id), state: .seeking)
+    }
+
     public func pause() {
-        guard state == .playing else { return }
+        guard state == .playing || state == .buffering || state == .recovering else { return }
+        wantsPause = true
         pipeline.setPaused(true)
         state = .paused
     }
 
     public func play() {
-        guard state == .paused else { return }
+        guard wantsPause else { return }
+        wantsPause = false
         pipeline.setPaused(false)
-        state = .playing
+        state = activeState
     }
 
     public func stop() {
+        generation += 1
         pipeline.cancel()
         isBuffering = false
+        wantsPause = false
+        subtitle = nil
         state = .stopped
     }
+
+    public func finishStopping() async { await pipeline.join() }
 }
 
-// Decode and enqueue on the presentation worker. The lock protects cancellation, pause,
-// and rate changes. Reader lifetime extends through the worker's last read.
+// A serial worker owns decoder, clock setup, cues and sample queues. Commands
+// invalidate an epoch under the lock and interrupt the reader, even during open.
+// A replacement cannot touch the renderers until the old producer has joined.
 private final class Pipeline: @unchecked Sendable {
-    enum Event: Sendable { case started(Bool, Bool), buffering(Bool, Int), finished, failed(String) }
+    enum Event: Sendable {
+        case started(Bool, Bool), buffering(Bool, Int), recovering, finished, failed(String)
+        case tracks([MediaTrack], Double?, Int?), cue(String?)
+    }
     typealias Listener = @MainActor @Sendable (Event) -> Void
     let clock = AVSampleBufferRenderSynchronizer()
+    private let worker = DispatchQueue(label: "dev.fandir.playback", qos: .userInitiated)
     private let audio = AVSampleBufferAudioRenderer()
     private let screen: AVSampleBufferVideoRenderer
     private var reader: OpaquePointer?
     private let lock = NSLock()
-    private var stopped = false
-    private var paused = false
-    private var running = false
-    private var held = false
-    private var live = false
+    private var requested = 0, epoch = 0
+    private var paused = false, running = false, held = false
+    private var live = false, audioAttached = false
     private var anchor: CMTime?
-    private var videoEnd = CMTime.zero
+    private var videoEnd = CMTime.zero, end = CMTime.zero
     private var stagedAudio: [CMSampleBuffer] = []
-    private var end = CMTime.zero
-    private var videoCount = 0
-    private var audioCount = 0
+    private var videoCount = 0, audioCount = 0
     private var decoder = Video()
     private var stereo = Stereo()
+    private var target = 0.0
+    private var stats = PlaybackMetrics()
+    private var published = PlaybackMetrics()
+    private var canRetry = false
+    private var startedAt = 0.0
+    private var cues: [(start: Double, end: Double, text: String)] = []
+    private var showing: String?
+    private var callback: Listener?
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
+    var snapshot: PlaybackMetrics { lock.withLock { published } }
 
     init(renderer: AVSampleBufferVideoRenderer, muted: Bool) {
         screen = renderer
@@ -98,9 +195,13 @@ private final class Pipeline: @unchecked Sendable {
         clock.addRenderer(screen)
     }
 
+    func join() async {
+        await withCheckedContinuation { continuation in worker.async { continuation.resume() } }
+    }
+
     func cancel() {
         lock.withLock {
-            stopped = true
+            requested = -1
             if let reader { fp_cancel(reader) }
             clock.rate = 0
         }
@@ -108,47 +209,108 @@ private final class Pipeline: @unchecked Sendable {
 
     func setPaused(_ value: Bool) {
         lock.withLock {
-            guard !stopped else { return }
             paused = value
-            clock.rate = value || held ? 0 : 1
+            clock.rate = value || held || !running || epoch != requested ? 0 : 1
         }
     }
 
-    func start(_ source: String, live: Bool, listener: @escaping Listener) {
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
-            self.live = live
-            decoder = Video(live: live)
-            do {
-                try run(source, listener: listener)
-                cancel()
-                DispatchQueue.main.async { listener(.finished) }
-            } catch {
-                cancel()
-                let reason = error.localizedDescription
-                DispatchQueue.main.async { listener(.failed(reason)) }
-            }
-            audio.flush()
-            screen.flush(removingDisplayedImage: false, completionHandler: nil)
+    func start(_ source: String, live: Bool, continuous: Bool, selection: Selection, generation: Int,
+               paused: Bool, listener: @escaping Listener) {
+        lock.withLock {
+            requested = generation
+            self.paused = paused
+            if let reader { fp_cancel(reader) }
+            clock.rate = 0
         }
+        worker.async { [self] in
+            guard lock.withLock({ epoch = generation; return requested == epoch }) else { return }
+            self.live = live
+            callback = listener
+            defer { callback = nil }
+            var failures: Int32 = 0
+            while lock.withLock({ requested == epoch }) {
+                reset(selection.position)
+                var failure: Error?
+                do {
+                    try run(source, selection: selection, listener: listener)
+                    if continuous {
+                        canRetry = true
+                        throw PlayerError("Live connection closed")
+                    }
+                } catch { failure = error }
+                lock.withLock { clock.rate = 0; running = false; held = false; published = stats }
+                audio.flush()
+                screen.flush(removingDisplayedImage: false, completionHandler: nil)
+                guard lock.withLock({ requested == epoch }) else { return }
+                guard let failure else {
+                    DispatchQueue.main.async { listener(.finished) }
+                    return
+                }
+                if startedAt > 0 && now - startedAt >= 30 && videoCount >= 100 { failures = 0 }
+                let delay = fp_retry_ms(failures)
+                guard live, source.first != "/", canRetry, delay >= 0 else {
+                    let reason = failure.localizedDescription
+                    DispatchQueue.main.async { listener(.failed(reason)) }
+                    return
+                }
+                failures += 1
+                stats.retries += 1
+                DispatchQueue.main.async { listener(.recovering) }
+                let until = now + Double(delay) / 1000
+                while now < until {
+                    if !lock.withLock({ requested == epoch }) { return }
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+            }
+        }
+    }
+
+    private func reset(_ seconds: Double) {
+        target = seconds
+        startedAt = 0
+        canRetry = false
+        videoCount = 0
+        audioCount = 0
+        end = .zero
+        videoEnd = .zero
+        stats.audioEnd = 0
+        stats.videoEnd = 0
+        anchor = nil
+        stagedAudio.removeAll()
+        cues.removeAll()
+        showing = nil
+        decoder = Video(live: live)
+        stereo = Stereo()
+        clock.setRate(0, time: CMTime(seconds: seconds, preferredTimescale: 1_000_000))
     }
 
     private func checkPlayback() throws {
         while true {
-            let (cancelled, waiting) = lock.withLock { (stopped, paused) }
+            let (cancelled, waiting) = lock.withLock { (requested != epoch, paused && running) }
             if cancelled { throw CancellationError() }
             if !waiting { break }
             Thread.sleep(forTimeInterval: 0.02)
         }
         if screen.status == .failed { throw screen.error ?? PlayerError("Video renderer failed") }
         if audio.status == .failed { throw audio.error ?? PlayerError("Audio renderer failed") }
+        if !cues.isEmpty || showing != nil {
+            let time = clock.currentTime().seconds
+            cues.removeAll { $0.end <= time }
+            let text = cues.last { $0.start <= time }?.text
+            if text != showing, let callback {
+                showing = text
+                DispatchQueue.main.async { callback(.cue(text)) }
+            }
+        }
     }
 
     private func begin(_ listener: @escaping Listener) throws {
         guard !running else { return }
         try lock.withLock {
-            if stopped { throw CancellationError() }
+            if requested != epoch { throw CancellationError() }
             running = true
-            clock.setRate(1, time: anchor ?? .zero)
+            startedAt = now
+            clock.setRate(paused ? 0 : 1, time: anchor ?? CMTime(seconds: target, preferredTimescale: 1_000_000))
         }
         let hardware = decoder.hardware, fields = decoder.deinterlacing
         DispatchQueue.main.async { listener(.started(hardware, fields)) }
@@ -157,6 +319,11 @@ private final class Pipeline: @unchecked Sendable {
     private func enqueue(_ frame: CMSampleBuffer, video: Bool, listener: @escaping Listener) throws {
         let pts = frame.presentationTimeStamp
         let duration = frame.duration.isNumeric ? frame.duration : .zero
+        if target > 0 && (video ? pts.seconds < target : (pts + duration).seconds <= target) { return }
+        if running && video && pts.seconds < clock.currentTime().seconds - 0.15 {
+            stats.lateFrames += 1
+            return
+        }
         if live && anchor == nil {
             if !video {
                 if stagedAudio.count == LivePolicy.maxAudioPreroll { stagedAudio.removeFirst() }
@@ -179,6 +346,9 @@ private final class Pipeline: @unchecked Sendable {
         if video {
             screen.enqueue(frame)
             videoCount += 1
+            stats.videoFrames += 1
+            stats.videoEnd = (pts + duration).seconds
+            lock.withLock { published = stats }
             videoEnd = max(videoEnd, pts + duration)
             if live && videoCount == 1 {
                 let staged = stagedAudio
@@ -188,6 +358,11 @@ private final class Pipeline: @unchecked Sendable {
         } else {
             audio.enqueue(frame)
             audioCount += 1
+            stats.audioFrames += frame.numSamples
+            if stats.audioEnd > 0 {
+                stats.maxAudioGap = max(stats.maxAudioGap, abs(pts.seconds - stats.audioEnd))
+            }
+            stats.audioEnd = (pts + duration).seconds
         }
         end = max(end, pts + duration)
         if let anchor {
@@ -201,33 +376,61 @@ private final class Pipeline: @unchecked Sendable {
 
     private func consume(_ input: FPSample, listener: @escaping Listener) throws {
         try autoreleasepool {
-            if input.kind == FP_PCM {
+            if input.kind == FP_TEXT {
+                if cues.count < 64, let data = input.data {
+                    let text = String(decoding: UnsafeBufferPointer(start: data, count: Int(input.size)), as: UTF8.self)
+                    let start = input.time.seconds
+                    cues.append((start, start + max(0.1, input.duration.seconds), text))
+                }
+            } else if input.kind == FP_PCM {
                 try enqueue(stereo.make(input), video: false, listener: listener)
             } else {
-                for frame in try decoder.decode(input) {
-                    try enqueue(frame, video: true, listener: listener)
-                }
+                let start = now
+                let decoded: [CMSampleBuffer]
+                do { decoded = try decoder.decode(input) }
+                catch { canRetry = live; throw error }
+                stats.decodeSeconds += now - start
+                for frame in decoded { try enqueue(frame, video: true, listener: listener) }
             }
         }
     }
 
     private func stream(_ buffer: LiveBuffer, listener: @escaping Listener) throws {
         var policy = LivePolicy()
+        var since: Double?
+        let previousJumps = stats.jumps, previousCorrupt = stats.corruptPackets
         buffer.start()
-        defer { buffer.finish() }
+        defer {
+            buffer.finish()
+            if let since { stats.holdSeconds += now - since }
+        }
         while true {
             try checkPlayback()
             let ahead = (videoEnd - clock.currentTime()).seconds
             let read = try buffer.next { level in
-                policy.update(running: running, videoAhead: ahead, input: level)
+                stats.queueBytes = level.bytes
+                stats.peakQueueBytes = max(stats.peakQueueBytes, level.bytes)
+                stats.queueSeconds = level.seconds
+                stats.jumps = previousJumps + level.jumps
+                stats.corruptPackets = previousCorrupt + level.corrupt
+                return policy.update(running: running, videoAhead: ahead, input: level)
             }
             let waiting = policy.buffering
             if waiting != held {
+                if waiting {
+                    stats.holds += 1
+                    stats.recoveryTarget = policy.recoverySeconds
+                    since = now
+                } else if let start = since {
+                    stats.holdSeconds += now - start
+                    since = nil
+                }
                 lock.withLock {
                     held = waiting
-                    clock.rate = held || paused || stopped ? 0 : 1
+                    published = stats
+                    clock.rate = held || paused || requested != epoch ? 0 : 1
                 }
-                let count = policy.recoveries
+                let count = stats.holds
                 DispatchQueue.main.async { listener(.buffering(waiting, count)) }
             }
             switch read {
@@ -239,20 +442,39 @@ private final class Pipeline: @unchecked Sendable {
         }
     }
 
-    private func run(_ source: String, listener: @escaping Listener) throws {
+    private func run(_ source: String, selection: Selection, listener: @escaping Listener) throws {
         guard let reader = fp_create() else { throw PlayerError("Cannot allocate reader") }
         defer {
             lock.withLock { self.reader = nil }
+            canRetry = canRetry || fp_retryable(reader) != 0
             fp_destroy(reader)
-            decoder = Video() // Release the VT session even if the host retains a stopped player.
+            decoder = Video()
+            stagedAudio.removeAll()
         }
         try lock.withLock {
-            if stopped { throw CancellationError() }
+            if requested != epoch { throw CancellationError() }
             self.reader = reader
         }
         let status = live ? fp_open_live(reader, source) : fp_open(reader, source)
         guard status == 0 else { throw PlayerError(String(cString: fp_error(reader))) }
-        if fp_has_audio(reader) != 0 { clock.addRenderer(audio) }
+        let index = selection.audio.map(Int32.init) ?? fp_audio_index(reader)
+        guard fp_select(reader, index, Int32(selection.subtitle ?? -1)) == 0 else {
+            throw PlayerError(String(cString: fp_error(reader)))
+        }
+        let tracks: [MediaTrack] = (0..<fp_stream_count(reader)).compactMap { i in
+            guard let language = fp_language(reader, i) else { return nil }
+            return MediaTrack(id: Int(i), kind: fp_track_kind(reader, i) == FP_PCM ? .audio : .subtitle,
+                              language: String(cString: language))
+        }
+        let duration = Double(fp_duration_us(reader)) / 1e6
+        DispatchQueue.main.async { listener(.tracks(tracks, duration > 0 ? duration : nil, index < 0 ? nil : Int(index))) }
+        if target > 0 && fp_seek(reader, Int64(target * 1e6)) < 0 {
+            throw PlayerError(String(cString: fp_error(reader)))
+        }
+        if !audioAttached && fp_has_audio(reader) != 0 {
+            clock.addRenderer(audio)
+            audioAttached = true
+        }
         if live {
             try stream(LiveBuffer(reader: reader), listener: listener)
         } else {
@@ -266,7 +488,10 @@ private final class Pipeline: @unchecked Sendable {
             }
         }
         for frame in try decoder.drain() { try enqueue(frame, video: true, listener: listener) }
-        guard videoCount > 0 else { throw PlayerError("No decodable video frames") }
+        guard videoCount > 0 else {
+            canRetry = live
+            throw PlayerError("No decodable video frames")
+        }
         try begin(listener)
         while clock.currentTime() < end {
             try checkPlayback()

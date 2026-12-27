@@ -56,7 +56,7 @@ for sdk in "$@"; do
       --disable-gpl --disable-nonfree --disable-version3 \
       --disable-everything --disable-autodetect "${platform[@]}" --disable-programs --disable-doc --disable-debug \
       --disable-avdevice --disable-swscale --enable-avfilter --enable-filter=bwdif,buffer,buffersink --enable-pic --enable-zlib \
-      --enable-protocol=file,http,tcp --enable-demuxer=mpegts,matroska \
+      --enable-protocol=file,http,tcp --enable-demuxer=mpegts,matroska,mov,hls,webvtt,aac \
       --enable-parser=h264,hevc,aac,ac3,mpegaudio --enable-decoder=h264,aac,ac3,eac3,mp2,mp3 \
       --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb > "$out/configure.log" 2>&1 || { tail -30 "$out/configure.log"; exit 1; }
     "$check" --configured-only "$out"

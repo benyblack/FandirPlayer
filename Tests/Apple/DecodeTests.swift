@@ -10,7 +10,7 @@ final class DecodeTests: XCTestCase {
     }
 
     func testDecodeMatrix() throws {
-        for name in ["h264.ts", "hevc.ts", "h264.mkv", "hevc.mkv", "tff.ts", "bff.ts"] {
+        for name in ["h264.ts", "hevc.ts", "h264.mkv", "hevc.mkv", "h264.mp4", "tff.ts", "bff.ts"] {
             try decode(name)
         }
     }

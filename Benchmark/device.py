@@ -32,18 +32,24 @@ def decode_result(log):
     raise RuntimeError("The benchmark exited without a result")
 
 
+def trial_request(source, engine, args):
+    return dict(engine=engine, url=source["url"], live=source.get("isLive", False),
+                verifyMotion=source.get("verifyMotion", False), finite=source.get("finite", False),
+                timeout=args.timeout, watch=args.watch, switches=source.get("switches"),
+                channels=source.get("channels"))
+
+
 def run_tv(device, bundle, source, engine, args):
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / "trial.json"
-        path.write_text(json.dumps(dict(engine=engine, url=source["url"], live=source.get("isLive", False),
-                                        verifyMotion=source.get("verifyMotion", False), timeout=args.timeout, watch=args.watch)))
+        path.write_text(json.dumps(trial_request(source, engine, args)))
         ctl("device", "copy", "to", "--device", device, "--source", str(path),
             "--domain-type", "appDataContainer", "--domain-identifier", bundle,
             "--destination", "tmp/trial.json")
     try:
         log = ctl("device", "process", "launch", "--device", device,
                   "--terminate-existing", "--console", bundle, "--device-trial",
-                  timeout=args.timeout + args.watch + 20)
+                  timeout=(args.timeout + args.watch + 2) * (1 + source.get("switches", 0)) + 20)
         return decode_result(log)
     except subprocess.TimeoutExpired:
         pass

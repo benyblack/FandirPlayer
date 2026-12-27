@@ -76,6 +76,9 @@ private struct Preview: View {
         case .idle, .opening: "Opening"
         case .playing: player.hardwareDecoding ? "Hardware" : "Software"
         case .paused: "Paused"
+        case .buffering: "Buffering"
+        case .recovering: "Reconnecting"
+        case .seeking: "Seeking"
         case .ended: "Finished"
         case .stopped: "Stopped"
         case .failed(let reason): reason

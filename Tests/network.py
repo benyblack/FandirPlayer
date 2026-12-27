@@ -18,5 +18,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, dir
     finally:
         server.shutdown()
 
-with interrupted_stream() as url:
-    subprocess.run(["swift", "test"], check=True, env={**os.environ, "FP_TEST_INTERRUPTED": url})
+class Controls(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/offline":
+            self.send_error(503)
+            return
+        super().do_GET()
+
+
+with interrupted_stream() as url, ThreadingHTTPServer(("127.0.0.1", 0), partial(Controls, directory=".build/controls")) as server:
+    Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    subprocess.run([".build/reader-test", f"{base}/index.m3u8"], check=True)
+    subprocess.run(["swift", "test"], check=True, env={**os.environ, "FP_TEST_INTERRUPTED": url, "FP_TEST_FAILURE": base + "/offline"})

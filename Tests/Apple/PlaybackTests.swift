@@ -1,4 +1,5 @@
 import XCTest
+import os
 @testable import FandirPlayer
 
 final class PlaybackTests: XCTestCase {
@@ -6,14 +7,17 @@ final class PlaybackTests: XCTestCase {
     func testAudioPreparationPrecedesPlaybackAndUsesDecodedLayout() async throws {
         let url = media("../../.build/controls/eac3.mkv").standardizedFileURL
         for channels in [6, 2] {
-            var requests: [Int] = []
-            let player = FandirPlayer(muted: true, surround: channels == 6) { requests.append($0) }
+            let requests = OSAllocatedUnfairLock(initialState: [Int]())
+            let player = FandirPlayer(muted: true, surround: channels == 6) { count in
+                XCTAssertFalse(Thread.isMainThread)
+                requests.withLock { $0.append(count) }
+            }
             player.start(url)
             for _ in 0..<120 {
                 if player.state == .playing && player.position > 0.3 { break }
                 try await Task.sleep(for: .milliseconds(25))
             }
-            XCTAssertEqual(requests, [channels])
+            XCTAssertEqual(requests.withLock { $0 }, [channels])
             XCTAssertEqual(player.metrics.audioChannels, channels)
             XCTAssertGreaterThan(player.position, 0.3)
             player.stop()
@@ -23,14 +27,23 @@ final class PlaybackTests: XCTestCase {
 
     @MainActor
     func testStopDuringAudioPreparationCancelsEnqueue() async throws {
-        var current: FandirPlayer?
-        let player = FandirPlayer(muted: true) { _ in current?.stop() }
-        current = player
+        let entered = OSAllocatedUnfairLock(initialState: false)
+        let resume = DispatchSemaphore(value: 0)
+        let player = FandirPlayer(muted: true) { _ in
+            entered.withLock { $0 = true }
+            XCTAssertEqual(resume.wait(timeout: .now() + 3), .success)
+        }
         player.start(media("h264.ts"))
+        for _ in 0..<100 {
+            if entered.withLock({ $0 }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(entered.withLock { $0 })
+        player.stop()
+        resume.signal()
         await player.finishStopping()
         XCTAssertEqual(player.state, .stopped)
         XCTAssertEqual(player.metrics.audioFrames, 0)
-        current = nil
     }
 
     @MainActor

@@ -56,11 +56,11 @@ public final class FandirPlayer: ObservableObject {
     public var position: TimeInterval { pipeline.clock.currentTime().seconds }
     public var metrics: PlaybackMetrics { pipeline.snapshot }
 
-    /// The optional host callback runs on the main actor before the first PCM
+    /// The optional host callback runs on the serial playback worker before the first PCM
     /// buffer of each format. Configure the active audio route here, before
     /// the audio renderer starts driving the playback clock.
     public init(muted: Bool = false, surround: Bool = false,
-                prepareAudioOutput: (@MainActor @Sendable (Int) -> Void)? = nil) {
+                prepareAudioOutput: (@Sendable (Int) -> Void)? = nil) {
         displayLayer.videoGravity = .resizeAspect
         pipeline = Pipeline(renderer: displayLayer.sampleBufferRenderer, muted: muted, surround: surround,
                             prepareAudioOutput: prepareAudioOutput)
@@ -196,7 +196,7 @@ private final class Pipeline: @unchecked Sendable {
     private var decoder = Video()
     private var hevc = false
     private let surround: Bool
-    private let prepareAudioOutput: (@MainActor @Sendable (Int) -> Void)?
+    private let prepareAudioOutput: (@Sendable (Int) -> Void)?
     private var preparedChannels = 0
     private var pcm = PCMBufferFactory()
     private var target = 0.0
@@ -214,7 +214,7 @@ private final class Pipeline: @unchecked Sendable {
     var snapshot: PlaybackMetrics { lock.withLock { published } }
 
     init(renderer: AVSampleBufferVideoRenderer, muted: Bool, surround: Bool,
-         prepareAudioOutput: (@MainActor @Sendable (Int) -> Void)?) {
+         prepareAudioOutput: (@Sendable (Int) -> Void)?) {
         self.prepareAudioOutput = prepareAudioOutput
         self.surround = surround
         screen = renderer
@@ -438,12 +438,10 @@ private final class Pipeline: @unchecked Sendable {
 
     private func prepareAudio(channels: Int) throws {
         guard let prepareAudioOutput, preparedChannels != channels else { return }
-        // Only the serial worker waits. Never hold the pipeline lock across
-        // host code, which may itself stop playback or replace the selection.
-        try DispatchQueue.main.sync {
-            guard lock.withLock({ requested == epoch }) else { throw CancellationError() }
-            prepareAudioOutput(channels)
-        }
+        // A route change can take hundreds of milliseconds. Keep it off
+        // the UI thread, outside the lock and before renderer attachment.
+        guard lock.withLock({ requested == epoch }) else { throw CancellationError() }
+        prepareAudioOutput(channels)
         guard lock.withLock({ requested == epoch }) else { throw CancellationError() }
         preparedChannels = channels
         if !audioAttached {

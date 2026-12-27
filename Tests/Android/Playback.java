@@ -26,14 +26,21 @@ public class Playback {
                         public void decoder(String name) { System.out.println("Decoder " + name); }
                     };
                     try (FandirPlayer player = new FandirPlayer(sink.getSurface(), true, listener)) {
+                        long start = System.nanoTime();
                         player.start(file, file.endsWith(".ts"));
                         long until = System.nanoTime() + 20000000000L;
                         while (System.nanoTime() < until && state.get() != FandirPlayer.State.ENDED &&
                                state.get() != FandirPlayer.State.FAILED) Thread.sleep(50);
+                        long elapsedMs = (System.nanoTime() - start) / 1000000L;
                         System.out.println(state.get() + " images=" + images + " video=" + player.videoFrames()
-                            + " pcm=" + player.pcmFrames() + " holds=" + player.rebuffers());
+                            + " pcm=" + player.pcmFrames() + " holds=" + player.rebuffers()
+                            + " underruns=" + player.audioUnderruns() + " elapsedMs=" + elapsedMs);
                         if (state.get() != FandirPlayer.State.ENDED || images.get() < 165 || player.pcmFrames() < 230000)
                             throw new AssertionError("Playback failed");
+                        // A stalled audio clock can eventually drain every frame with no reported hold.
+                        if (file.endsWith("/grouped.ts") && (images.get() < 280 || player.pcmFrames() < 440000
+                                || elapsedMs > 12000 || player.audioUnderruns() > 3))
+                            throw new AssertionError("Grouped AAC did not sustain real-time playback");
                         player.awaitStopped();
                     }
                 }

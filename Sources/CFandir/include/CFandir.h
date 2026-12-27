@@ -22,8 +22,9 @@ typedef struct {
 
 // All policy structs start zeroed. Times in microseconds except retry delay.
 typedef struct {
-    int holds, holding;
+    int holds, holding, pressure;
     int64_t jitter_us, target_us;
+    int64_t window_wall_us, window_video_us, delivered_us, recovery_at_us;
 } FPBufferPolicy;
 void fp_delivery(FPBufferPolicy *, int64_t wall_us, int64_t video_us, int blocked);
 int fp_hold(FPBufferPolicy *, int playing, int64_t ahead_us, int64_t queued_us,

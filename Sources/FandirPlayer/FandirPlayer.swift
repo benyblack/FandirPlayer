@@ -189,6 +189,7 @@ private final class Pipeline: @unchecked Sendable {
     private var stagedAudio: [CMSampleBuffer] = []
     private var videoCount = 0, audioCount = 0
     private var decoder = Video()
+    private var hevc = false
     private let surround: Bool
     private var pcm = PCMBufferFactory()
     private var target = 0.0
@@ -438,6 +439,7 @@ private final class Pipeline: @unchecked Sendable {
                 try enqueue(pcm.make(input), video: false, listener: listener)
             } else {
                 let start = now
+                hevc = input.kind == FP_HEVC
                 let decoded: [CMSampleBuffer]
                 do { decoded = try decoder.decode(input) }
                 catch {
@@ -471,6 +473,10 @@ private final class Pipeline: @unchecked Sendable {
                 stats.queueSeconds = level.seconds
                 stats.jumps = previousJumps + level.jumps
                 stats.corruptPackets = previousCorrupt + level.corrupt
+                if !running && videoCount == 1 &&
+                    LivePolicy.needsPreroll(hevc: hevc, elapsed: now - lastPictureTime, input: level) {
+                    return true
+                }
                 return policy.update(running: running, videoAhead: ahead, input: level)
             }
             let waiting = policy.buffering

@@ -15,8 +15,18 @@ struct LivePolicy {
     var buffering: Bool { policy.holding != 0 }
     var recoverySeconds: Double { Double(policy.target_us) / 1e6 }
 
+    // After decoding the first picture, store headroom as compressed
+    // packets. HEVC has a deeper reorder queue and less playable lead.
+    static func needsPreroll(hevc: Bool, elapsed: Double, input: LiveBuffer.Level) -> Bool {
+        guard !input.closed, !input.full, elapsed < (hevc ? 0.35 : 0.12) else { return false }
+        let base = hevc ? 0.26 : 0.20
+        let extra = min(0.09, Double(input.jitter) / 1e6)
+        return input.seconds < base + extra
+    }
+
     mutating func update(running: Bool, videoAhead: Double, input: LiveBuffer.Level) -> Bool {
         policy.jitter_us = input.jitter
+        policy.delivered_us = input.delivered
         let ahead = videoAhead.isFinite ? Int64(min(60, max(-60, videoAhead)) * 1e6) : 0
         return fp_hold(&policy, running ? 1 : 0, ahead, Int64(input.seconds * 1e6),
                        input.empty ? 1 : 0, input.full ? 1 : 0, input.closed ? 1 : 0) != 0
@@ -58,6 +68,7 @@ final class LiveBuffer: @unchecked Sendable {
         let seconds: Double
         let full, empty, closed: Bool
         var jitter: Int64 = 0
+        var delivered: Int64 = 0
         var bytes = 0
         var corrupt = 0
         var jumps = 0
@@ -158,7 +169,8 @@ final class LiveBuffer: @unchecked Sendable {
         condition.lock()
         defer { condition.unlock() }
         let level = Level(seconds: duration, full: full || blocked, empty: count == 0, closed: closed,
-                          jitter: delivery.jitter_us, bytes: bytes, corrupt: corrupt, jumps: jumps)
+                          jitter: delivery.jitter_us, delivered: delivery.delivered_us,
+                          bytes: bytes, corrupt: corrupt, jumps: jumps)
         let holding = hold(level)
         if count == 0 && closed {
             if let failure { throw failure }

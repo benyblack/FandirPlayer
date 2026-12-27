@@ -10,9 +10,9 @@ final class ReliabilityTests: XCTestCase {
         XCTAssertEqual(policy.jitter_us, 0)
         fp_delivery(&policy, 600000, 100000, 0)
         XCTAssertEqual(fp_hold(&policy, 1, 0, 0, 1, 0, 0), 1)
-        XCTAssertEqual(policy.target_us, 425000)
+        XCTAssertEqual(policy.target_us, 620000)
         XCTAssertEqual(fp_hold(&policy, 1, 0, 300000, 0, 0, 0), 1)
-        XCTAssertEqual(fp_hold(&policy, 1, 0, 425000, 0, 0, 0), 0)
+        XCTAssertEqual(fp_hold(&policy, 1, 0, 620000, 0, 0, 0), 0)
     }
 
     func testEpochsPreserveReordering() {

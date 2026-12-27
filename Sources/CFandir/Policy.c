@@ -1,23 +1,46 @@
 #include "CFandir.h"
 #include <limits.h>
 
-// The producer measures media time received between waits. Backpressure
-// is not evidence of a slow connection. Keep a smoothed delivery deficit.
+// Accumulate short intervals before measuring a deficit. A demuxer can
+// return several frames in one burst. Never charge time blocked on the
+// consumer to the network. The peak decays by 50 ms per second delivered.
 void fp_delivery(FPBufferPolicy *p, int64_t wall_us, int64_t video_us, int blocked) {
-    if (blocked || wall_us <= 0 || video_us < 0) return;
-    int64_t deficit = wall_us > video_us ? wall_us - video_us : 0;
-    if (deficit > 600000) deficit = 600000;
-    p->jitter_us = (3 * p->jitter_us + deficit) / 4;
+    if (wall_us < 0 || video_us < 0) return;
+    if (video_us > 2000000) video_us = 2000000;
+    p->delivered_us += video_us;
+    if (blocked) {
+        p->window_wall_us = p->window_video_us = 0;
+        return;
+    }
+    p->window_wall_us += wall_us > 2000000 ? 2000000 : wall_us;
+    p->window_video_us += video_us;
+    if (p->window_video_us < 250000 && p->window_wall_us < 250000) return;
+    int64_t deficit = p->window_wall_us - p->window_video_us;
+    int64_t decayed = p->jitter_us - p->window_video_us / 20;
+    p->jitter_us = deficit > decayed ? deficit : decayed;
+    if (p->jitter_us < 0) p->jitter_us = 0;
+    if (p->jitter_us > 400000) p->jitter_us = 400000;
+    p->window_wall_us = p->window_video_us = 0;
 }
 
 int fp_hold(FPBufferPolicy *p, int playing, int64_t ahead_us, int64_t queued_us,
             int empty, int full, int closed) {
     if (p->holding) {
-        if (closed || full || queued_us >= p->target_us) p->holding = 0;
-    } else if (playing && !closed && empty && ahead_us <= 15000) {
+        // A blocked read may only reveal the size of the outage when the
+        // first packet returns. Finish building that reserve before resuming.
+        if (p->jitter_us > p->target_us) p->target_us = p->jitter_us;
+        if (closed || full || queued_us >= p->target_us) {
+            p->holding = 0;
+            p->recovery_at_us = p->delivered_us;
+        }
+    } else if (playing && !closed && !full && empty && ahead_us <= 15000) {
         if (p->holds < INT_MAX) p->holds++;
-        int level = p->holds < 3 ? p->holds : 3;
-        p->target_us = level * 300000 + p->jitter_us;
+        // Keep lifetime diagnostics separate from recent starvation. Every
+        // 12 seconds of uninterrupted media retires one level of pressure.
+        int64_t stable = (p->delivered_us - p->recovery_at_us) / 12000000;
+        p->pressure = stable >= p->pressure ? 0 : p->pressure - (int)stable;
+        if (p->pressure < 3) p->pressure++;
+        p->target_us = 220000 + (p->pressure - 1) * 340000 + p->jitter_us;
         if (p->target_us > 900000) p->target_us = 900000;
         p->holding = 1;
     }

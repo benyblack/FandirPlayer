@@ -20,7 +20,8 @@ struct FPReader {
     AVPacket *packet;
     AVFrame *frame;
     uint8_t *pcm;
-    int pcm_capacity;
+    int pcm_capacity, channels;
+    bool surround;
     int video, audio, kind, rate;
     bool draining, live, retryable, local, secure, opened, checked_fields, fields;
     int subtitle, corrupt;
@@ -82,6 +83,7 @@ int fp_discontinuities(const FPReader *r) { return r->timelines[0].jumps + r->ti
 int fp_corrupt_packets(const FPReader *r) { return r->corrupt; }
 int fp_retryable(const FPReader *r) { return r->retryable; }
 int fp_stream_count(const FPReader *r) { return (int)r->format->nb_streams; }
+void fp_enable_surround(FPReader *r) { r->surround = true; }
 int fp_audio_index(const FPReader *r) { return r->audio; }
 
 int fp_track_kind(const FPReader *r, int index) {
@@ -156,10 +158,13 @@ static int open_source(FPReader *r, const char *source, bool live) {
                 (https ? "https,tls,tcp" : "http,https,tls,tcp"), 0);
     av_dict_set(&options, "tls_verify", "1", 0);
     av_dict_set(&options, "rw_timeout", "10000000", 0);
-    av_dict_set(&options, "analyzeduration", live ? "300000" : "1500000", 0);
+    av_dict_set(&options, "analyzeduration", live ? "150000" : "1500000", 0);
     if (live) {
         av_dict_set(&options, "probesize", "524288", 0);
-        av_dict_set(&options, "fpsprobesize", "3", 0);
+        // Presentation uses packet timestamps. Do not wait for an FPS
+        // estimate or scan the end of a nominally seekable live transport.
+        av_dict_set(&options, "fpsprobesize", "0", 0);
+        av_dict_set(&options, "skip_estimate_duration_from_pts", "1", 0);
         // TS probes AAC again even when its program table identifies it.
         // Bound this per-stream lookahead independently of aggregate bitrate.
         av_dict_set(&options, "max_probe_packets", "3", 0);
@@ -230,7 +235,7 @@ static int64_t timestamp(FPReader *r, int stream, int64_t pts) {
 static int emit_audio(FPReader *r, FPSample *s, bool reconfigured) {
     AVFrame *frame = r->frame;
     if (frame->sample_rate <= 0 ||
-        frame->nb_samples <= 0 || frame->nb_samples > INT_MAX / 4)
+        frame->nb_samples <= 0 || frame->nb_samples > INT_MAX / 12)
         return fail(r, AVERROR_INVALIDDATA, "Invalid audio frame");
     // MPEG-TS can pack several AAC frames behind one PES timestamp. Count
     // samples from the last real anchor so rounding never accumulates.
@@ -242,37 +247,45 @@ static int emit_audio(FPReader *r, FPSample *s, bool reconfigured) {
     if (!r->audio_anchored) return 0;
     if (r->rate && r->rate != frame->sample_rate) swr_free(&r->resampler);
     if (!r->resampler) {
-        AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+        // Only preserve surround when the input speakers are identified.
+        // swresample maps side/back variants and folds 7.1 into the side pair.
+        r->channels = r->surround && frame->ch_layout.nb_channels >= 6 &&
+                      frame->ch_layout.order != AV_CHANNEL_ORDER_UNSPEC ? 6 : 2;
+        AVChannelLayout layout = r->channels == 6 ? (AVChannelLayout)AV_CHANNEL_LAYOUT_5POINT1
+                                                  : (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
         r->rate = frame->sample_rate;
-        CHECK(swr_alloc_set_opts2(&r->resampler, &stereo, AV_SAMPLE_FMT_S16, r->rate,
-                                  &frame->ch_layout, frame->format, r->rate, 0, NULL), "Configure stereo");
-        CHECK(swr_init(r->resampler), "Initialize stereo");
+        CHECK(swr_alloc_set_opts2(&r->resampler, &layout, AV_SAMPLE_FMT_S16, r->rate,
+                                  &frame->ch_layout, frame->format, r->rate, 0, NULL), "Configure PCM");
+        CHECK(swr_init(r->resampler), "Initialize PCM");
     }
     // Stable AAC and AC-3 frames reuse the same storage. Keep capacity
     // separate from the emitted length when the frame size changes.
-    if (frame->nb_samples > r->pcm_capacity) {
-        uint8_t *larger = av_realloc(r->pcm, (size_t)frame->nb_samples * 4);
+    int bytes = frame->nb_samples * 2 * r->channels;
+    if (bytes > r->pcm_capacity) {
+        uint8_t *larger = av_realloc(r->pcm, (size_t)bytes);
         if (!larger) return fail(r, AVERROR(ENOMEM), "Allocate PCM");
         r->pcm = larger;
-        r->pcm_capacity = frame->nb_samples;
+        r->pcm_capacity = bytes;
     }
     AVFrame output = {0};
-    output.ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+    output.ch_layout = r->channels == 6 ? (AVChannelLayout)AV_CHANNEL_LAYOUT_5POINT1
+                                       : (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
     output.format = AV_SAMPLE_FMT_S16;
     output.sample_rate = r->rate;
     output.data[0] = r->pcm;
     output.extended_data = output.data;
-    output.linesize[0] = frame->nb_samples * 4;
+    output.linesize[0] = bytes;
     output.nb_samples = frame->nb_samples;
     int rc = swr_convert_frame(r->resampler, &output, frame);
     if (rc == AVERROR_INPUT_CHANGED && !reconfigured) {
         swr_free(&r->resampler);
         return emit_audio(r, s, true);
     }
-    CHECK(rc, "Convert stereo");
+    CHECK(rc, "Convert PCM");
     int64_t offset = av_rescale(r->audio_samples, AV_TIME_BASE, r->rate);
     r->audio_samples += output.nb_samples;
-    *s = (FPSample){ .kind = FP_PCM, .data = r->pcm, .size = output.nb_samples * 4,
+    *s = (FPSample){ .kind = FP_PCM, .data = r->pcm, .size = output.nb_samples * 2 * r->channels,
+                     .channels = r->channels,
                      .sample_rate = r->rate, .pts_us = av_sat_add64(r->audio_anchor_us, offset),
                      .duration_us = av_rescale(output.nb_samples, AV_TIME_BASE, r->rate) };
     return 1;

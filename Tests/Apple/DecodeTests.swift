@@ -54,7 +54,7 @@ final class DecodeTests: XCTestCase {
             throw PlayerError(String(cString: fp_error(reader)))
         }
         let video = Video()
-        var audio = Stereo()
+        var audio = PCMBufferFactory()
         var item = FPSample()
         var times: [CMTime] = []
         var audioEnd = CMTime.zero
@@ -93,4 +93,66 @@ final class DecodeTests: XCTestCase {
 func media(_ name: String) -> URL {
     URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().appendingPathComponent("Demo/Media/" + name)
+}
+
+extension DecodeTests {
+    private func control(_ name: String) throws -> OpaquePointer {
+        let path = media("../../.build/controls/" + name + ".mkv").standardizedFileURL.path
+        let reader = try XCTUnwrap(fp_create())
+        guard fp_open(reader, path) == 0 else {
+            defer { fp_destroy(reader) }
+            throw PlayerError(String(cString: fp_error(reader)))
+        }
+        return reader
+    }
+
+    func testSurroundAndStereoCompatibility() throws {
+        var pcm = PCMBufferFactory()
+        for codec in ["eac3", "truehd", "dca", "flac"] {
+            for channels in [6, 2] {
+                let reader = try control(codec)
+                defer { fp_destroy(reader) }
+                if channels == 6 { fp_enable_surround(reader) }
+                var item = FPSample()
+                var samples = 0
+                var signal = Array(repeating: false, count: channels)
+                while true {
+                    let result = fp_read(reader, &item)
+                    if result <= 0 {
+                        XCTAssertEqual(result, 0, String(cString: fp_error(reader)))
+                        break
+                    }
+                    guard item.kind == FP_PCM else { continue }
+                    XCTAssertEqual(Int(item.channels), channels, codec)
+                    let frame = try pcm.make(item)
+                    XCTAssertEqual(frame.formatDescription?.audioStreamBasicDescription?.mChannelsPerFrame, UInt32(channels))
+                    samples += frame.numSamples
+                    let bytes = UnsafeBufferPointer(start: item.data, count: Int(item.size))
+                    for i in bytes.indices where bytes[i] != 0 { signal[(i / 2) % channels] = true }
+                }
+                XCTAssertTrue(signal.allSatisfy { $0 }, codec)
+                XCTAssertEqual(Double(samples)/48000, 2, accuracy: 0.06, codec)
+            }
+        }
+    }
+
+    func testHDRTransferSurvivesDecode() throws {
+        for (name, transfer) in [("smpte2084", kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ),
+                                 ("arib-std-b67", kCVImageBufferTransferFunction_ITU_R_2100_HLG)] {
+            let reader = try control(name)
+            defer { fp_destroy(reader) }
+            var item = FPSample()
+            let video = Video()
+            var frames = 0
+            while fp_read(reader, &item) > 0 {
+                for sample in try video.decode(item) {
+                    let image = try XCTUnwrap(sample.imageBuffer)
+                    XCTAssertEqual(CVPixelBufferGetPixelFormatType(image), kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+                    XCTAssertEqual(CVBufferCopyAttachment(image, kCVImageBufferTransferFunctionKey, nil) as? String, transfer as String)
+                    frames += 1
+                }
+            }
+            XCTAssertGreaterThan(frames, 0)
+        }
+    }
 }

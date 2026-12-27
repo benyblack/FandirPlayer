@@ -2,6 +2,10 @@ import AVFoundation
 import CFandir
 import Combine
 
+public enum AudioOutputMode: String, Sendable, CaseIterable {
+    case auto, stereo, surround
+}
+
 public struct PlaybackMetrics: Sendable {
     public internal(set) var videoFrames = 0, lateFrames = 0, audioFrames = 0
     public internal(set) var retries = 0, holds = 0, jumps = 0, corruptPackets = 0
@@ -9,6 +13,10 @@ public struct PlaybackMetrics: Sendable {
     public internal(set) var queueSeconds = 0.0, recoveryTarget = 0.0
     public internal(set) var holdSeconds = 0.0, decodeSeconds = 0.0
     public internal(set) var audioEnd = 0.0, videoEnd = 0.0
+    /// Decoded PCM and the mix actually enqueued, respectively.
+    public internal(set) var audioChannels = 0
+    public internal(set) var outputChannels = 0
+    public internal(set) var openSeconds = 0.0
     public internal(set) var maxAudioGap = 0.0
 }
 
@@ -54,9 +62,30 @@ public final class FandirPlayer: ObservableObject {
     public var position: TimeInterval { pipeline.clock.currentTime().seconds }
     public var metrics: PlaybackMetrics { pipeline.snapshot }
 
-    public init(muted: Bool = false) {
+    /// The optional host callback runs on the serial playback worker before the first PCM
+    /// buffer of each format. Configure the active audio route here, before
+    /// the audio renderer starts driving the playback clock.
+    public init(muted: Bool = false, surround: Bool = false,
+                prepareAudioOutput: (@Sendable (Int) -> Void)? = nil) {
         displayLayer.videoGravity = .resizeAspect
-        pipeline = Pipeline(renderer: displayLayer.sampleBufferRenderer, muted: muted)
+        pipeline = Pipeline(renderer: displayLayer.sampleBufferRenderer, muted: muted, surround: surround,
+                            dialogueBoost: false, prepareAudioOutput: prepareAudioOutput.map { prepare in
+                                { @Sendable channels in prepare(channels); return channels }
+                            })
+    }
+
+    /// The host resolves the requested channel count on the active route
+    /// before rendering. Return 2 when 5.1 is unavailable. Without a host,
+    /// Auto is conservative and Surround delegates hardware routing to the OS.
+    public init(muted: Bool = false, audioOutput: AudioOutputMode, dialogueBoost: Bool = false,
+                selectOutput: (@Sendable (Int) -> Int)? = nil) {
+        displayLayer.videoGravity = .resizeAspect
+        pipeline = Pipeline(renderer: displayLayer.sampleBufferRenderer, muted: muted, surround: true,
+                            dialogueBoost: dialogueBoost) { decoded in
+            let requested = audioOutput == .stereo ? 2 : decoded
+            let selected = selectOutput?(requested) ?? (audioOutput == .surround ? requested : 2)
+            return requested == 6 && selected == 6 ? 6 : 2
+        }
     }
 
     deinit { pipeline.cancel() }
@@ -187,7 +216,12 @@ private final class Pipeline: @unchecked Sendable {
     private var stagedAudio: [CMSampleBuffer] = []
     private var videoCount = 0, audioCount = 0
     private var decoder = Video()
-    private var stereo = Stereo()
+    private var hevc = false
+    private let surround: Bool
+    private let dialogueBoost: Bool
+    private let prepareAudioOutput: (@Sendable (Int) -> Int)?
+    private var preparedChannels = 0
+    private var pcm = PCMBufferFactory()
     private var target = 0.0
     private var stats = PlaybackMetrics()
     private var published = PlaybackMetrics()
@@ -202,7 +236,11 @@ private final class Pipeline: @unchecked Sendable {
     private var now: Double { CACurrentMediaTime() }
     var snapshot: PlaybackMetrics { lock.withLock { published } }
 
-    init(renderer: AVSampleBufferVideoRenderer, muted: Bool) {
+    init(renderer: AVSampleBufferVideoRenderer, muted: Bool, surround: Bool,
+         dialogueBoost: Bool, prepareAudioOutput: (@Sendable (Int) -> Int)?) {
+        self.dialogueBoost = dialogueBoost
+        self.prepareAudioOutput = prepareAudioOutput
+        self.surround = surround
         screen = renderer
         audio.isMuted = muted
         clock.delaysRateChangeUntilHasSufficientMediaData = false
@@ -296,6 +334,7 @@ private final class Pipeline: @unchecked Sendable {
         canRetry = false
         videoCount = 0
         audioCount = 0
+        preparedChannels = 0
         end = .zero
         videoEnd = .zero
         stats.audioEnd = 0
@@ -305,7 +344,7 @@ private final class Pipeline: @unchecked Sendable {
         cues.removeAll()
         showing = nil
         decoder = Video(live: live, softwareAVC: softwareAVC)
-        stereo = Stereo()
+        pcm = PCMBufferFactory()
         clock.setRate(0, time: CMTime(seconds: seconds, preferredTimescale: 1_000_000))
     }
 
@@ -421,6 +460,25 @@ private final class Pipeline: @unchecked Sendable {
         }
     }
 
+    private func prepareAudio(channels: Int) throws {
+        guard preparedChannels != channels else { return }
+        guard let prepareAudioOutput else {
+            preparedChannels = channels
+            stats.outputChannels = channels
+            return
+        }
+        // A route change can take hundreds of milliseconds. Keep it off
+        // the UI thread, outside the lock and before renderer attachment.
+        guard lock.withLock({ requested == epoch }) else { throw CancellationError() }
+        stats.outputChannels = prepareAudioOutput(channels)
+        guard lock.withLock({ requested == epoch }) else { throw CancellationError() }
+        preparedChannels = channels
+        if !audioAttached {
+            clock.addRenderer(audio)
+            audioAttached = true
+        }
+    }
+
     private func consume(_ input: FPSample, listener: @escaping Listener) throws {
         try autoreleasepool {
             if input.kind == FP_TEXT {
@@ -430,9 +488,13 @@ private final class Pipeline: @unchecked Sendable {
                     cues.append((start, start + max(0.1, input.duration.seconds), text))
                 }
             } else if input.kind == FP_PCM {
-                try enqueue(stereo.make(input), video: false, listener: listener)
+                try prepareAudio(channels: Int(input.channels))
+                stats.audioChannels = Int(input.channels)
+                let frame = try pcm.make(input, outputChannels: stats.outputChannels, dialogueBoost: dialogueBoost)
+                try enqueue(frame, video: false, listener: listener)
             } else {
                 let start = now
+                hevc = input.kind == FP_HEVC
                 let decoded: [CMSampleBuffer]
                 do { decoded = try decoder.decode(input) }
                 catch {
@@ -466,13 +528,17 @@ private final class Pipeline: @unchecked Sendable {
                 stats.queueSeconds = level.seconds
                 stats.jumps = previousJumps + level.jumps
                 stats.corruptPackets = previousCorrupt + level.corrupt
+                if !running && videoCount == 1 &&
+                    LivePolicy.needsPreroll(hevc: hevc, elapsed: now - lastPictureTime, input: level) {
+                    return true
+                }
                 return policy.update(running: running, videoAhead: ahead, input: level)
             }
             let waiting = policy.buffering
+            if waiting || held { stats.recoveryTarget = policy.recoverySeconds }
             if waiting != held {
                 if waiting {
                     stats.holds += 1
-                    stats.recoveryTarget = policy.recoverySeconds
                     since = now
                 } else if let start = since {
                     stats.holdSeconds += now - start
@@ -508,7 +574,10 @@ private final class Pipeline: @unchecked Sendable {
             if requested != epoch { throw CancellationError() }
             self.reader = reader
         }
+        if surround { fp_enable_surround(reader) }
+        let opening = now
         let status = live ? fp_open_live(reader, source) : fp_open(reader, source)
+        stats.openSeconds = now - opening
         guard status == 0 else { throw PlayerError(String(cString: fp_error(reader))) }
         let index = selection.audio.map(Int32.init) ?? fp_audio_index(reader)
         guard fp_select(reader, index, Int32(selection.subtitle ?? -1)) == 0 else {
@@ -524,7 +593,7 @@ private final class Pipeline: @unchecked Sendable {
         if target > 0 && fp_seek(reader, Int64(target * 1e6)) < 0 {
             throw PlayerError(String(cString: fp_error(reader)))
         }
-        if !audioAttached && fp_has_audio(reader) != 0 {
+        if prepareAudioOutput == nil && !audioAttached && fp_has_audio(reader) != 0 {
             clock.addRenderer(audio)
             audioAttached = true
         }

@@ -14,15 +14,22 @@ typedef struct {
     const uint8_t *data; // Borrowed until next read or destroy.
     int size;
     int key_frame;
-    int sample_rate; // PCM only: signed 16-bit, interleaved stereo, native endian.
+    int sample_rate; // PCM only: signed 16-bit, interleaved, native endian.
     int interlaced; // Stream-level field order indicates interlace.
     int reorder_depth; // Decoder-reported presentation delay, zero when unknown.
+    int channels; // PCM only: 2 or 6 (L R C LFE Ls Rs). Stereo unless opted in.
 } FPSample;
+
+// Signed 16-bit native-endian 5.1 PCM to stereo or 5.1. In-place is safe.
+// Returns bytes written or -1 on invalid size, capacity or layout.
+int fp_mix_51(const uint8_t *input, int bytes, uint8_t *output, int capacity,
+              int channels, int dialogue_boost);
 
 // All policy structs start zeroed. Times in microseconds except retry delay.
 typedef struct {
-    int holds, holding;
+    int holds, holding, pressure;
     int64_t jitter_us, target_us;
+    int64_t window_wall_us, window_video_us, delivered_us, recovery_at_us;
 } FPBufferPolicy;
 void fp_delivery(FPBufferPolicy *, int64_t wall_us, int64_t video_us, int blocked);
 int fp_hold(FPBufferPolicy *, int playing, int64_t ahead_us, int64_t queued_us,
@@ -53,6 +60,8 @@ const char *fp_language(const FPReader *, int index);
 int fp_audio_index(const FPReader *);
 int fp_select(FPReader *, int audio, int subtitle);
 int fp_seek(FPReader *, int64_t us);
+// Set before the first read. Mix wider layouts down to 5.1, never upmix.
+void fp_enable_surround(FPReader *reader);
 int fp_has_audio(const FPReader *reader);
 // 1 = sample, 0 = end of stream, negative = error. Video is Annex B.
 int fp_read(FPReader *reader, FPSample *sample);

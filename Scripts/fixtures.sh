@@ -35,7 +35,7 @@ for transfer in smpte2084 arib-std-b67; do
     -c:v libx265 -preset ultrafast -x265-params log-level=error:pools=2:colorprim=bt2020:transfer=$transfer:colormatrix=bt2020nc ".build/controls/$transfer.mkv"
 done
 for codec in eac3 flac truehd dca; do
-  ffmpeg -y -v error -i Demo/Media/h264.mp4 \
+  ffmpeg -y -v error -cpuflags 0 -i Demo/Media/h264.mp4 \
     -f lavfi -i "aevalsrc=sin(440*t)|sin(550*t)|sin(660*t)|sin(220*t)|sin(770*t)|sin(880*t):s=48000:d=2:c=5.1" \
-    -map 0:v -map 1:a -t 2 -c:v copy -c:a "$codec" -strict -2 ".build/controls/$codec.mkv"
+    -map 0:v -map 1:a -t 2 -c:v copy -c:a "$codec" -threads:a 1 -strict -2 ".build/controls/$codec.mkv"
 done

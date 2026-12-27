@@ -20,6 +20,7 @@ struct FPReader {
     AVPacket *packet;
     AVFrame *frame;
     uint8_t *pcm;
+    int pcm_capacity;
     int video, audio, kind, rate;
     bool draining, live, retryable, local, secure, opened, checked_fields, fields;
     int subtitle, corrupt;
@@ -247,7 +248,14 @@ static int emit_audio(FPReader *r, FPSample *s, bool reconfigured) {
                                   &frame->ch_layout, frame->format, r->rate, 0, NULL), "Configure stereo");
         CHECK(swr_init(r->resampler), "Initialize stereo");
     }
-    CHECK(av_reallocp(&r->pcm, (size_t)frame->nb_samples * 4), "Allocate PCM");
+    // Stable AAC and AC-3 frames reuse the same storage. Keep capacity
+    // separate from the emitted length when the frame size changes.
+    if (frame->nb_samples > r->pcm_capacity) {
+        uint8_t *larger = av_realloc(r->pcm, (size_t)frame->nb_samples * 4);
+        if (!larger) return fail(r, AVERROR(ENOMEM), "Allocate PCM");
+        r->pcm = larger;
+        r->pcm_capacity = frame->nb_samples;
+    }
     AVFrame output = {0};
     output.ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
     output.format = AV_SAMPLE_FMT_S16;

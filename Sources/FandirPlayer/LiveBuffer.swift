@@ -66,7 +66,11 @@ final class LiveBuffer: @unchecked Sendable {
     private let reader: OpaquePointer
     private let condition = NSCondition()
     private let group = DispatchGroup()
-    private var packets: [OwnedSample] = []
+    // Single-producer/single-consumer ring. Clearing slots immediately
+    // releases the payload, including when a channel goes idle.
+    private var packets = [OwnedSample?](repeating: nil, count: LivePolicy.maxPackets)
+    private var head = 0
+    private var count = 0
     private var bytes = 0
     private var duration = 0.0
     private var blocked = false
@@ -108,7 +112,7 @@ final class LiveBuffer: @unchecked Sendable {
     }
 
     private var full: Bool {
-        packets.count >= LivePolicy.maxPackets || duration >= LivePolicy.maxVideoSeconds
+        count == packets.count || duration >= LivePolicy.maxVideoSeconds
     }
 
     func push(_ sample: OwnedSample) -> Bool {
@@ -130,7 +134,8 @@ final class LiveBuffer: @unchecked Sendable {
         }
         corrupt = Int(fp_corrupt_packets(reader))
         jumps = Int(fp_discontinuities(reader))
-        packets.append(sample)
+        packets[(head + count) % packets.count] = sample
+        count += 1
         bytes += sample.count
         duration += sample.videoDuration
         condition.signal()
@@ -152,21 +157,24 @@ final class LiveBuffer: @unchecked Sendable {
     func next(hold: (Level) -> Bool) throws -> Read {
         condition.lock()
         defer { condition.unlock() }
-        let level = Level(seconds: duration, full: full || blocked, empty: packets.isEmpty, closed: closed,
+        let level = Level(seconds: duration, full: full || blocked, empty: count == 0, closed: closed,
                           jitter: delivery.jitter_us, bytes: bytes, corrupt: corrupt, jumps: jumps)
         let holding = hold(level)
-        if packets.isEmpty && closed {
+        if count == 0 && closed {
             if let failure { throw failure }
             return .end
         }
-        if holding || packets.isEmpty {
+        if holding || count == 0 {
             _ = condition.wait(until: Date(timeIntervalSinceNow: 0.015))
             return .wait
         }
-        let packet = packets.removeFirst()
+        guard let packet = packets[head] else { throw PlayerError("Missing live packet") }
+        packets[head] = nil
+        head = (head + 1) % packets.count
+        count -= 1
         bytes -= packet.count
         duration = max(0, duration - packet.videoDuration)
-        condition.signal()
+        if blocked { condition.signal() }
         return .packet(packet)
     }
 }

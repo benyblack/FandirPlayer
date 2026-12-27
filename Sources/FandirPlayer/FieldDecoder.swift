@@ -6,6 +6,7 @@ import CoreVideo
 /// ownership and the conversion to Core Media timestamps belong in this adapter.
 final class FieldDecoder: PictureDecoder {
     private let fields: OpaquePointer
+    private var pictures = PictureBuffers()
     private var pool: CVPixelBufferPool?
     private var started = false
     private var dimensions: (Int, Int, Bool)?
@@ -39,7 +40,7 @@ final class FieldDecoder: PictureDecoder {
             if code == 0 { return frames }
             if code < 0 { try check(code, "Deinterlace") }
             let image = try surface(picture)
-            frames.append(try pictureBuffer(image, pts: CMTime(value: picture.pts_us, timescale: 1_000_000),
+            frames.append(try pictures.make(image, pts: CMTime(value: picture.pts_us, timescale: 1_000_000),
                 duration: CMTime(value: picture.duration_us, timescale: 1_000_000)))
         }
     }

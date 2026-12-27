@@ -16,19 +16,25 @@ extension FPSample {
     var duration: CMTime { CMTime(value: duration_us, timescale: 1_000_000) }
 }
 
-// Copy before the next fp_read invalidates the borrowed bytes.
-func buffer(_ bytes: UnsafeRawBufferPointer, format: CMFormatDescription,
-            pts: CMTime, duration: CMTime, count: Int) throws -> CMSampleBuffer {
-    guard count > 0, let base = bytes.baseAddress else { throw PlayerError("Empty buffer") }
+// Allocate the final contiguous storage once. Producers fill it synchronously
+// before borrowed reader or queue bytes go out of scope.
+func buffer(byteCount: Int, format: CMFormatDescription,
+            pts: CMTime, duration: CMTime, count: Int,
+            fill: (UnsafeMutableRawBufferPointer) -> Void) throws -> CMSampleBuffer {
+    guard count > 0, byteCount > 0, byteCount % count == 0 else { throw PlayerError("Invalid buffer size") }
     var block: CMBlockBuffer?
     try check(CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil,
-        blockLength: bytes.count, blockAllocator: nil, customBlockSource: nil, offsetToData: 0,
-        dataLength: bytes.count, flags: 0, blockBufferOut: &block), "Allocate sample")
+        blockLength: byteCount, blockAllocator: nil, customBlockSource: nil, offsetToData: 0,
+        dataLength: byteCount, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block), "Allocate sample")
     guard let block else { throw PlayerError("Missing data block") }
-    try check(CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block,
-        offsetIntoDestination: 0, dataLength: bytes.count), "Copy sample")
+    var address: UnsafeMutablePointer<Int8>?
+    var length = 0
+    try check(CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &length,
+        totalLengthOut: nil, dataPointerOut: &address), "Access sample")
+    guard let address, length == byteCount else { throw PlayerError("Noncontiguous sample") }
+    fill(UnsafeMutableRawBufferPointer(start: address, count: byteCount))
     var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
-    var size = bytes.count / count
+    var size = byteCount / count
     var sample: CMSampleBuffer?
     try check(CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: format,
         sampleCount: count, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1,
@@ -50,21 +56,31 @@ struct Stereo {
                 formatDescriptionOut: &format), "Describe PCM")
         }
         guard let format else { throw PlayerError("Missing audio format") }
-        return try buffer(UnsafeRawBufferPointer(start: input.data, count: Int(input.size)), format: format,
+        guard let data = input.data, input.size > 0, input.size % 4 == 0 else { throw PlayerError("Invalid PCM") }
+        return try buffer(byteCount: Int(input.size), format: format,
                           pts: input.time, duration: CMTime(value: 1, timescale: input.sample_rate),
-                          count: Int(input.size) / 4)
+                          count: Int(input.size) / 4) {
+            $0.copyMemory(from: UnsafeRawBufferPointer(start: data, count: Int(input.size)))
+        }
     }
 }
 
-func pictureBuffer(_ image: CVPixelBuffer, pts: CMTime, duration: CMTime) throws -> CMSampleBuffer {
-    var description: CMVideoFormatDescription?
-    try check(CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image,
-        formatDescriptionOut: &description), "Describe picture")
-    guard let description else { throw PlayerError("No pixel format") }
-    var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
-    var sample: CMSampleBuffer?
-    try check(CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: image,
-        formatDescription: description, sampleTiming: &timing, sampleBufferOut: &sample), "Prepare picture")
-    guard let sample else { throw PlayerError("Missing picture") }
-    return sample
+// Keep the description with the decoder. A pool can change attachments
+// (including color space) between pictures of the same dimensions.
+struct PictureBuffers {
+    private var description: CMVideoFormatDescription?
+
+    mutating func make(_ image: CVPixelBuffer, pts: CMTime, duration: CMTime) throws -> CMSampleBuffer {
+        if description.map({ CMVideoFormatDescriptionMatchesImageBuffer($0, imageBuffer: image) }) != true {
+            try check(CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image,
+                formatDescriptionOut: &description), "Describe picture")
+        }
+        guard let description else { throw PlayerError("No pixel format") }
+        var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        try check(CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: image,
+            formatDescription: description, sampleTiming: &timing, sampleBufferOut: &sample), "Prepare picture")
+        guard let sample else { throw PlayerError("Missing picture") }
+        return sample
+    }
 }

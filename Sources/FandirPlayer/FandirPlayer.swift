@@ -199,7 +199,7 @@ private final class Pipeline: @unchecked Sendable {
     private var cues: [(start: Double, end: Double, text: String)] = []
     private var showing: String?
     private var callback: Listener?
-    private var now: Double { ProcessInfo.processInfo.systemUptime }
+    private var now: Double { CACurrentMediaTime() }
     var snapshot: PlaybackMetrics { lock.withLock { published } }
 
     init(renderer: AVSampleBufferVideoRenderer, muted: Bool) {
@@ -369,15 +369,25 @@ private final class Pipeline: @unchecked Sendable {
             clock.setRate(0, time: pts)
         }
         if let anchor, !video && pts + duration <= anchor { return }
-        // Bound read-ahead and break preroll if either renderer fills first.
-        while !(video ? screen.isReadyForMoreMediaData : audio.isReadyForMoreMediaData)
-                || (running && pts.seconds > clock.currentTime().seconds + 0.75) {
+        // Keep live headroom primarily in the compressed queue. Only tighten
+        // the decoded lead when the other track has enough runway too.
+        while true {
+            let time = running ? clock.currentTime().seconds : 0
+            let otherEnd = video ? stats.audioEnd : stats.videoEnd
+            let enough = (video && !audioAttached) || otherEnd - time > 0.12
+            let lead = live && enough ? 0.32 : 0.75
+            let excess = running && time.isFinite ? pts.seconds - time - lead : 0
+            let ready = video ? screen.isReadyForMoreMediaData : audio.isReadyForMoreMediaData
+            if ready && excess <= 0 { break }
             try checkPlayback()
-            if !live && running && pts.seconds - clock.currentTime().seconds > 30 {
+            if !live && running && pts.seconds - time > 30 {
                 throw PlayerError("Source timestamp discontinuity")
             }
             try begin(listener)
-            Thread.sleep(forTimeInterval: 0.005)
+            // A known future timestamp gives a deadline. Use short retries
+            // only for renderer backpressure and cap delay for pause/stop.
+            let delay = excess > 0 ? min(0.02, max(0.001, excess / Double(lock.withLock { speed }))) : 0.005
+            Thread.sleep(forTimeInterval: delay)
         }
         if video {
             screen.enqueue(frame)

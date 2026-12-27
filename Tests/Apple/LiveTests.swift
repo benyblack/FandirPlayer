@@ -25,6 +25,42 @@ final class LiveTests: XCTestCase {
             input: .init(seconds: 0, full: false, empty: true, closed: true)))
     }
 
+    func testWrappedQueueKeepsFIFOAndExactLevel() throws {
+        let reader = try XCTUnwrap(fp_create())
+        defer { fp_destroy(reader) }
+        let queue = LiveBuffer(reader: reader)
+        var produced = 0, consumed = 0
+        for _ in 0..<6 {
+            while produced - consumed < LivePolicy.maxPackets {
+                var sample = FPSample()
+                sample.size = 1
+                sample.kind = Int32(FP_PCM)
+                sample.pts_us = Int64(produced)
+                let packet = try [UInt8(truncatingIfNeeded: produced)].withUnsafeBufferPointer {
+                    sample.data = $0.baseAddress
+                    return try OwnedSample(sample)
+                }
+                XCTAssertTrue(queue.push(packet))
+                produced += 1
+            }
+            for i in 0..<173 {
+                let read = try queue.next { level in
+                    XCTAssertEqual(level.bytes, produced - consumed)
+                    XCTAssertEqual(level.full, i == 0)
+                    XCTAssertEqual(level.seconds, 0)
+                    return false
+                }
+                guard case .packet(let packet) = read else { return XCTFail("Missing packet") }
+                packet.withSample {
+                    XCTAssertEqual($0.pts_us, Int64(consumed))
+                    XCTAssertEqual($0.data[0], UInt8(truncatingIfNeeded: consumed))
+                }
+                consumed += 1
+            }
+        }
+        queue.finish()
+    }
+
     func testQueuePreservesBytesAndReleasesBlockedWriter() throws {
         let reader = try XCTUnwrap(fp_create())
         defer { fp_destroy(reader) }

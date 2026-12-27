@@ -15,6 +15,7 @@ struct FPFields {
     AVFilterGraph *graph;
     AVFilterContext *source, *sink;
     AVFrame *decoded, *output;
+    AVPacket *packet;
     int drained;
 };
 
@@ -22,6 +23,7 @@ void fp_fields_destroy(FPFields *v) {
     if (!v) return;
     avfilter_graph_free(&v->graph);
     avcodec_free_context(&v->decoder);
+    av_packet_free(&v->packet);
     av_frame_free(&v->decoded);
     av_frame_free(&v->output);
     free(v);
@@ -35,7 +37,8 @@ FPFields *fp_fields_create(void) {
     v->decoder = avcodec_alloc_context3(codec);
     v->decoded = av_frame_alloc();
     v->output = av_frame_alloc();
-    if (v->decoder && v->decoded && v->output) {
+    v->packet = av_packet_alloc();
+    if (v->decoder && v->decoded && v->output && v->packet) {
         v->decoder->pkt_timebase = AV_TIME_BASE_Q;
         v->decoder->thread_count = 3;
         v->decoder->thread_type = FF_THREAD_SLICE;
@@ -70,8 +73,7 @@ static int setup(FPFields *v) {
 int fp_fields_send(FPFields *v, const FPSample *s) {
     if (!s) return avcodec_send_packet(v->decoder, NULL);
     if (s->kind != FP_H264 || !s->data || s->size <= 0) return AVERROR(EINVAL);
-    AVPacket *packet = av_packet_alloc();
-    if (!packet) return AVERROR(ENOMEM);
+    AVPacket *packet = v->packet;
     // The sample is borrowed. Give the decoder a padded, reference-counted copy.
     int rc = av_new_packet(packet, s->size);
     if (rc >= 0) {
@@ -80,7 +82,7 @@ int fp_fields_send(FPFields *v, const FPSample *s) {
         packet->duration = s->duration_us;
         rc = avcodec_send_packet(v->decoder, packet);
     }
-    av_packet_free(&packet);
+    av_packet_unref(packet);
     return rc;
 }
 
@@ -121,8 +123,12 @@ int fp_fields_receive(FPFields *v, FPPicture *p) {
 int fp_fields_copy_nv12(FPFields *v, uint8_t *y, int ys, uint8_t *uv, int uvs) {
     AVFrame *f = v->output;
     if (!f->data[0] || !y || !uv || ys < f->width || uvs < f->width) return AVERROR(EINVAL);
-    for (int row = 0; row < f->height; ++row)
-        memcpy(y + (size_t)row * ys, f->data[0] + (ptrdiff_t)row * f->linesize[0], f->width);
+    if (ys == f->width && f->linesize[0] == ys) {
+        memcpy(y, f->data[0], (size_t)ys * f->height);
+    } else {
+        for (int row = 0; row < f->height; ++row)
+            memcpy(y + (size_t)row * ys, f->data[0] + (ptrdiff_t)row * f->linesize[0], f->width);
+    }
     for (int row = 0; row < f->height / 2; ++row) {
         uint8_t *dst = uv + (size_t)row * uvs;
         const uint8_t *u = f->data[1] + (ptrdiff_t)row * f->linesize[1];

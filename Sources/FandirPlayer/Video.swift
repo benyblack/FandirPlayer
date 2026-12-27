@@ -7,17 +7,38 @@ struct AnnexB {
     static func units(_ bytes: UnsafeBufferPointer<UInt8>) -> [Range<Int>] {
         var result: [Range<Int>] = []
         var start: Int?
-        var zeros = 0
-        for i in bytes.indices {
-            if bytes[i] == 0 { zeros += 1; continue }
-            if bytes[i] == 1 && zeros >= 2 {
-                if let start, start < i - zeros { result.append(start..<(i - zeros)) }
-                start = i + 1
-            }
-            zeros = 0
+        guard let base = bytes.baseAddress else { return [] }
+        var cursor = 2
+        while cursor < bytes.count,
+              let hit = memchr(base + cursor, 1, bytes.count - cursor) {
+            let i = UnsafeRawPointer(base).distance(to: hit)
+            cursor = i + 1
+            guard bytes[i - 1] == 0, bytes[i - 2] == 0 else { continue }
+            var end = i - 2
+            while end > 0 && bytes[end - 1] == 0 { end -= 1 }
+            if let start, start < end { result.append(start..<end) }
+            start = cursor
         }
         if let start, start < bytes.count { result.append(start..<bytes.count) }
         return result
+    }
+
+    // One copy per NAL into Core Media's own storage, with no intermediate
+    // Data joining the picture, slice and supplemental units.
+    static func pack(_ ranges: [Range<Int>], from bytes: UnsafeBufferPointer<UInt8>,
+                     into destination: UnsafeMutableRawBufferPointer) {
+        var offset = 0
+        for range in ranges {
+            let length = UInt32(range.count).bigEndian
+            withUnsafeBytes(of: length) {
+                UnsafeMutableRawBufferPointer(rebasing: destination[offset..<(offset + 4)]).copyMemory(from: $0)
+            }
+            offset += 4
+            let target = UnsafeMutableRawBufferPointer(rebasing: destination[offset..<(offset + range.count)])
+            target.copyMemory(from: UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(bytes)[range]))
+            offset += range.count
+        }
+        assert(offset == destination.count)
     }
 }
 
@@ -69,6 +90,7 @@ private final class NativeDecoder: PictureDecoder {
     private var parameters: [Int: Data] = [:]
     private(set) var hardware = false
     private var pending: [CMSampleBuffer] = []
+    private var pictures = PictureBuffers()
 
     deinit {
         if let session { VTDecompressionSessionInvalidate(session) }
@@ -110,20 +132,20 @@ private final class NativeDecoder: PictureDecoder {
     func decode(_ input: FPSample) throws -> [CMSampleBuffer] {
         let hevc = input.kind == FP_HEVC
         let bytes = UnsafeBufferPointer(start: input.data, count: Int(input.size))
-        var payload = Data()
+        var ranges = AnnexB.units(bytes)
+        var size = 0
         var picture = false
-        for range in AnnexB.units(bytes) {
+        try ranges.removeAll { range in
             let type = Int(hevc ? (bytes[range.lowerBound] >> 1) & 63 : bytes[range.lowerBound] & 31)
             if hevc ? (32...34).contains(type) : (7...8).contains(type) {
                 let set = Data(bytes[range])
                 if session != nil && parameters[type] != set { throw PlayerError("Video format changed") }
                 parameters[type] = set
-                continue
+                return true
             }
             if hevc ? type < 32 : (1...5).contains(type) { picture = true }
-            var length = UInt32(range.count).bigEndian
-            withUnsafeBytes(of: &length) { payload.append(contentsOf: $0) }
-            payload.append(contentsOf: bytes[range])
+            size += 4 + range.count
+            return false
         }
         guard picture else { return [] }
         if session == nil {
@@ -131,8 +153,9 @@ private final class NativeDecoder: PictureDecoder {
             try configure(hevc: hevc)
         }
         guard let session, let format else { throw PlayerError("Missing decoder") }
-        let encoded = try payload.withUnsafeBytes {
-            try buffer($0, format: format, pts: input.time, duration: input.duration, count: 1)
+        let encoded = try buffer(byteCount: size, format: format, pts: input.time,
+                                 duration: input.duration, count: 1) {
+            AnnexB.pack(ranges, from: bytes, into: $0)
         }
         // No async or temporal processing flags: the output handler finishes before return.
         final class Output: @unchecked Sendable {
@@ -147,8 +170,9 @@ private final class NativeDecoder: PictureDecoder {
             }, "Decode picture")
         try check(output.status, "Video output")
         guard let image = output.image else { throw PlayerError("Decoder returned no picture") }
-        pending.append(try pictureBuffer(image, pts: input.time, duration: input.duration))
-        pending.sort { $0.presentationTimeStamp < $1.presentationTimeStamp }
+        let decoded = try pictures.make(image, pts: input.time, duration: input.duration)
+        let index = pending.lastIndex { $0.presentationTimeStamp <= input.time }.map { $0 + 1 } ?? 0
+        pending.insert(decoded, at: index)
         return pending.count > depth ? [pending.removeFirst()] : []
     }
 

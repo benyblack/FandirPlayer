@@ -38,3 +38,17 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
           Scripts/ffmpeg.sh "$SDK"
           Scripts/check_ffmpeg_license.py ".build/vendor/$SDK"
+      - name: Test playback against generated clips and interrupted HTTP
+        if: matrix.sdk == 'macosx'
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+          Scripts/test.sh
+      - name: Build Android TV decoder bridge and AAR
+        if: matrix.sdk == 'android'
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          export CMAKE="$ANDROID_HOME/cmake/3.31.5/bin/cmake"
+          Scripts/build-android.sh
+          Scripts/android-aar.sh

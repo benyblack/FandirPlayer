@@ -125,3 +125,7 @@ Scripts/report.py comparison.jsonl --baseline earlier.jsonl --controls short.jso
 ```
 
 A break in the connection to the developer computer may lose a pending trial. The app emits results at the end of each run. Separate reliability rows retain their own revision and timing. Use the same device model and tvOS release as the comparison group. Choose `finite: true` in a suite entry for a finite recording replayed with live buffer settings.
+
+### Verification boundaries
+
+Pull requests exercise the generated clips, native reader, Apple playback tests, local HTTP recovery and the Android adapter build. The separate physical-device suite requires a signed app, the selected Apple TV and a local network. Run the two control scripts before using real URLs. Review all seven validation rows and the 100-switch result. Keep any timeouts in the comparison. Record the signed build revision and use `--baseline` only with matching trial settings. Credentials, viewing history, release signing and physical-device addresses stay outside CI.

@@ -2,6 +2,7 @@ package dev.fandir.player;
 
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioDeviceInfo;
 import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
@@ -19,6 +20,7 @@ import java.util.Iterator;
  * surfaces, then awaitStopped on a background thread before releasing it. */
 public final class FandirPlayer implements AutoCloseable {
     static { System.loadLibrary("fandir"); }
+    public enum AudioOutputMode { AUTO, STEREO, SURROUND }
     public enum State { OPENING, PLAYING, PAUSED, BUFFERING, RECOVERING, ENDED, FAILED, STOPPED }
     public interface Listener {
         void state(State state);
@@ -27,6 +29,7 @@ public final class FandirPlayer implements AutoCloseable {
         default void decoder(String name) {}
     }
     private static native long create();
+    private static native int mix51(byte[] pcm, int channels, boolean boost);
     private static native int open(long ptr, String source, boolean live, long seekUs, int audio, int sub, int[] info);
     private static native byte[] read(long ptr, long[] metadata);
     private static native String track(long ptr, int index);
@@ -38,7 +41,10 @@ public final class FandirPlayer implements AutoCloseable {
 
     private final Surface surface;
     private final Listener listener;
-    private final boolean muted;
+    private final boolean muted, dialogueBoost, allowSurround;
+    private volatile int decodedChannels, outputChannels;
+    public int decodedChannels() { return decodedChannels; }
+    public int outputChannels() { return outputChannels; }
     private Thread worker;
     private volatile boolean paused, stopped;
     private long handle;
@@ -55,9 +61,31 @@ public final class FandirPlayer implements AutoCloseable {
     public int audioUnderruns() { return underruns; }
 
     public FandirPlayer(Surface output, boolean muted, Listener listener) {
+        this(output, muted, listener, AudioOutputMode.AUTO, false, null);
+    }
+
+    /** Supply the current output device, not an arbitrary attached device.
+     * An unknown or stereo-only route always gets a local stereo mix. */
+    public FandirPlayer(Surface output, boolean muted, Listener listener, AudioOutputMode mode,
+                        boolean dialogueBoost, AudioDeviceInfo route) {
+        this.dialogueBoost = dialogueBoost;
+        this.allowSurround = supportsSurround(mode, route);
         this.surface = output;
         this.listener = listener;
         this.muted = muted;
+    }
+
+    private static boolean supportsSurround(AudioOutputMode mode, AudioDeviceInfo route) {
+        if (mode == AudioOutputMode.STEREO || route == null || !route.isSink()) return false;
+        int type = route.getType();
+        if (mode == AudioOutputMode.AUTO && type != AudioDeviceInfo.TYPE_HDMI &&
+            type != AudioDeviceInfo.TYPE_HDMI_ARC && type != AudioDeviceInfo.TYPE_HDMI_EARC &&
+            type != AudioDeviceInfo.TYPE_USB_DEVICE) return false;
+        int[] encodings = route.getEncodings();
+        boolean pcm = encodings.length == 0;
+        for (int format : encodings) if (format == AudioFormat.ENCODING_PCM_16BIT) pcm = true;
+        if (pcm) for (int count : route.getChannelCounts()) if (count >= 6) return true;
+        return false;
     }
 
     public void start(String source, boolean live) { start(source, live, 0, -1, -1); }
@@ -138,7 +166,7 @@ public final class FandirPlayer implements AutoCloseable {
     }
 
     private static final class Packet {
-        final long[] meta = new long[7];
+        final long[] meta = new long[8];
         final byte[] data;
         Packet(long ptr) { data = read(ptr, meta); }
         long duration() { return meta[1] == 1 || meta[1] == 2 ? Math.max(0, meta[3]) : 0; }
@@ -413,7 +441,7 @@ public final class FandirPlayer implements AutoCloseable {
                         if (candidate.data == null) return;
                         if (candidate.meta[1] != 3) continue;
                         // Let the FIFO path change track format at the right boundary.
-                        if (audio != null && candidate.meta[4] != rate) return;
+                        if (audio != null && (candidate.meta[4] != rate || candidate.meta[7] != decodedChannels)) return;
                         if (candidate.meta[2] > pts + AUDIO_LEAD_US) return;
                         next = candidate;
                         it.remove();
@@ -441,29 +469,55 @@ public final class FandirPlayer implements AutoCloseable {
             lastUnderruns = 0;
         }
 
+        private AudioTrack startTrack(int channels) {
+            int mask = channels == 6 ? AudioFormat.CHANNEL_OUT_5POINT1 : AudioFormat.CHANNEL_OUT_STEREO;
+            int pcm = AudioFormat.ENCODING_PCM_16BIT;
+            int minimum = AudioTrack.getMinBufferSize(rate, mask, pcm);
+            if (minimum <= 0) throw new IllegalArgumentException("Unsupported PCM format");
+            AudioTrack track = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+                .setAudioFormat(new AudioFormat.Builder().setChannelMask(mask).setEncoding(pcm).setSampleRate(rate).build())
+                .setBufferSizeInBytes(Math.max(rate * 3 / 4 * channels * 2, minimum)).build();
+            try {
+                if (track.getChannelCount() != channels) throw new IllegalStateException("PCM layout mismatch");
+                track.setVolume(muted ? 0 : 1);
+                track.play();
+                return track;
+            } catch (RuntimeException error) {
+                track.release();
+                throw error;
+            }
+        }
+
         private void writeAudio(Packet p) throws Exception {
-            if (audio == null || rate != p.meta[4]) {
+            if (audio == null || rate != p.meta[4] || decodedChannels != p.meta[7]) {
                 releaseAudio();
                 rate = (int)p.meta[4];
-                int stereo = AudioFormat.CHANNEL_OUT_STEREO, pcm = AudioFormat.ENCODING_PCM_16BIT;
-                audio = new AudioTrack.Builder()
-                    .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
-                    .setAudioFormat(new AudioFormat.Builder().setChannelMask(stereo).setEncoding(pcm).setSampleRate(rate).build())
-                    .setBufferSizeInBytes(Math.max(rate * 3, AudioTrack.getMinBufferSize(rate, stereo, pcm))).build();
-                audio.setVolume(muted ? 0 : 1);
+                decodedChannels = (int)p.meta[7];
+                if (decodedChannels == 6 && allowSurround) {
+                    try { audio = startTrack(6); }
+                    catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException rejected) {
+                        // A TV may advertise six channels for encoded formats only.
+                    }
+                }
+                if (audio == null) audio = startTrack(2);
+                outputChannels = audio.getChannelCount();
                 audioBase = p.meta[2];
                 lastHead = written = 0;
-                audio.play();
             }
-            ByteBuffer data = ByteBuffer.wrap(p.data);
+            int bytes = decodedChannels == 6 ? mix51(p.data, outputChannels, dialogueBoost) : p.data.length;
+            int stride = outputChannels * 2;
+            if (bytes <= 0 || bytes % stride != 0) throw new IllegalStateException("Invalid PCM packet");
+            ByteBuffer data = ByteBuffer.wrap(p.data, 0, bytes);
             audioStart = System.nanoTime();
             while (!stopped && data.hasRemaining()) {
                 int n = audio.write(data, data.remaining(), AudioTrack.WRITE_NON_BLOCKING);
                 if (n < 0 || System.nanoTime() - audioStart > 2000000000L)
                     throw new IllegalStateException("Audio output stalled");
                 if (n == 0) Thread.sleep(3);
-                written += n / 4;
-                pcmFrames += n / 4;
+                if (n % stride != 0) throw new IllegalStateException("Partial PCM frame");
+                written += n / stride;
+                pcmFrames += n / stride;
             }
             sampleUnderruns();
         }

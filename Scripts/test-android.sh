@@ -10,7 +10,7 @@ mkdir -p "$out"
 rm -rf "$out/classes"
 jar="$sdk/platforms/android-36/android.jar"
 Scripts/build-android.sh
-[[ -f Demo/Media/h264.mp4 ]] || Scripts/fixtures.sh
+[[ -f Demo/Media/h264.mp4 && -f .build/controls/eac3.mkv ]] || Scripts/fixtures.sh
 # Remux without re-encoding. TS muxing groups AAC into bursts behind
 # video, reproducing starvation even with the whole clip on local storage.
 ffmpeg -v error -y -stream_loop 1 -i Demo/Media/h264.ts -t 10 -c copy "$out/grouped.ts"
@@ -21,5 +21,5 @@ adb=("$sdk/platform-tools/adb" -s "$device")
 dest="/data/local/tmp/fandir-$$"
 "${adb[@]}" shell mkdir "$dest"
 trap '"${adb[@]}" shell rm -rf "$dest"' EXIT
-"${adb[@]}" push "$out/classes.dex" .build/android/libfandir.so Demo/Media/{h264.ts,h264.mp4,hevc.mkv} "$out/grouped.ts" "$dest/" >/dev/null
-"${adb[@]}" shell "cd $dest && export CLASSPATH=$dest/classes.dex LD_LIBRARY_PATH=$dest && app_process $dest Playback $dest/h264.ts $dest/hevc.mkv $dest/h264.mp4 $dest/grouped.ts"
+"${adb[@]}" push "$out/classes.dex" .build/android/libfandir.so Demo/Media/{h264.ts,h264.mp4,hevc.mkv} .build/controls/eac3.mkv "$out/grouped.ts" "$dest/" >/dev/null
+"${adb[@]}" shell "cd $dest && export CLASSPATH=$dest/classes.dex LD_LIBRARY_PATH=$dest && app_process $dest Playback $dest/h264.ts $dest/hevc.mkv $dest/h264.mp4 $dest/grouped.ts $dest/eac3.mkv"

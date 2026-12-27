@@ -20,6 +20,11 @@ typedef struct {
     int channels; // PCM only: 2 or 6 (L R C LFE Ls Rs). Stereo unless opted in.
 } FPSample;
 
+// Signed 16-bit native-endian 5.1 PCM to stereo or 5.1. In-place is safe.
+// Returns bytes written or -1 on invalid size, capacity or layout.
+int fp_mix_51(const uint8_t *input, int bytes, uint8_t *output, int capacity,
+              int channels, int dialogue_boost);
+
 // All policy structs start zeroed. Times in microseconds except retry delay.
 typedef struct {
     int holds, holding, pressure;

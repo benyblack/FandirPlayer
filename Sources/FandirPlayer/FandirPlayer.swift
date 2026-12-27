@@ -2,6 +2,10 @@ import AVFoundation
 import CFandir
 import Combine
 
+public enum AudioOutputMode: String, Sendable, CaseIterable {
+    case auto, stereo, surround
+}
+
 public struct PlaybackMetrics: Sendable {
     public internal(set) var videoFrames = 0, lateFrames = 0, audioFrames = 0
     public internal(set) var retries = 0, holds = 0, jumps = 0, corruptPackets = 0
@@ -9,7 +13,9 @@ public struct PlaybackMetrics: Sendable {
     public internal(set) var queueSeconds = 0.0, recoveryTarget = 0.0
     public internal(set) var holdSeconds = 0.0, decodeSeconds = 0.0
     public internal(set) var audioEnd = 0.0, videoEnd = 0.0
+    /// Decoded PCM and the mix actually enqueued, respectively.
     public internal(set) var audioChannels = 0
+    public internal(set) var outputChannels = 0
     public internal(set) var openSeconds = 0.0
     public internal(set) var maxAudioGap = 0.0
 }
@@ -63,7 +69,23 @@ public final class FandirPlayer: ObservableObject {
                 prepareAudioOutput: (@Sendable (Int) -> Void)? = nil) {
         displayLayer.videoGravity = .resizeAspect
         pipeline = Pipeline(renderer: displayLayer.sampleBufferRenderer, muted: muted, surround: surround,
-                            prepareAudioOutput: prepareAudioOutput)
+                            dialogueBoost: false, prepareAudioOutput: prepareAudioOutput.map { prepare in
+                                { @Sendable channels in prepare(channels); return channels }
+                            })
+    }
+
+    /// The host resolves the requested channel count on the active route
+    /// before rendering. Return 2 when 5.1 is unavailable. Without a host,
+    /// Auto is conservative and Surround delegates hardware routing to the OS.
+    public init(muted: Bool = false, audioOutput: AudioOutputMode, dialogueBoost: Bool = false,
+                selectOutput: (@Sendable (Int) -> Int)? = nil) {
+        displayLayer.videoGravity = .resizeAspect
+        pipeline = Pipeline(renderer: displayLayer.sampleBufferRenderer, muted: muted, surround: true,
+                            dialogueBoost: dialogueBoost) { decoded in
+            let requested = audioOutput == .stereo ? 2 : decoded
+            let selected = selectOutput?(requested) ?? (audioOutput == .surround ? requested : 2)
+            return requested == 6 && selected == 6 ? 6 : 2
+        }
     }
 
     deinit { pipeline.cancel() }
@@ -196,7 +218,8 @@ private final class Pipeline: @unchecked Sendable {
     private var decoder = Video()
     private var hevc = false
     private let surround: Bool
-    private let prepareAudioOutput: (@Sendable (Int) -> Void)?
+    private let dialogueBoost: Bool
+    private let prepareAudioOutput: (@Sendable (Int) -> Int)?
     private var preparedChannels = 0
     private var pcm = PCMBufferFactory()
     private var target = 0.0
@@ -214,7 +237,8 @@ private final class Pipeline: @unchecked Sendable {
     var snapshot: PlaybackMetrics { lock.withLock { published } }
 
     init(renderer: AVSampleBufferVideoRenderer, muted: Bool, surround: Bool,
-         prepareAudioOutput: (@Sendable (Int) -> Void)?) {
+         dialogueBoost: Bool, prepareAudioOutput: (@Sendable (Int) -> Int)?) {
+        self.dialogueBoost = dialogueBoost
         self.prepareAudioOutput = prepareAudioOutput
         self.surround = surround
         screen = renderer
@@ -437,11 +461,16 @@ private final class Pipeline: @unchecked Sendable {
     }
 
     private func prepareAudio(channels: Int) throws {
-        guard let prepareAudioOutput, preparedChannels != channels else { return }
+        guard preparedChannels != channels else { return }
+        guard let prepareAudioOutput else {
+            preparedChannels = channels
+            stats.outputChannels = channels
+            return
+        }
         // A route change can take hundreds of milliseconds. Keep it off
         // the UI thread, outside the lock and before renderer attachment.
         guard lock.withLock({ requested == epoch }) else { throw CancellationError() }
-        prepareAudioOutput(channels)
+        stats.outputChannels = prepareAudioOutput(channels)
         guard lock.withLock({ requested == epoch }) else { throw CancellationError() }
         preparedChannels = channels
         if !audioAttached {
@@ -461,7 +490,8 @@ private final class Pipeline: @unchecked Sendable {
             } else if input.kind == FP_PCM {
                 try prepareAudio(channels: Int(input.channels))
                 stats.audioChannels = Int(input.channels)
-                try enqueue(pcm.make(input), video: false, listener: listener)
+                let frame = try pcm.make(input, outputChannels: stats.outputChannels, dialogueBoost: dialogueBoost)
+                try enqueue(frame, video: false, listener: listener)
             } else {
                 let start = now
                 hevc = input.kind == FP_HEVC

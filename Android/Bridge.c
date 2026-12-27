@@ -17,6 +17,7 @@ typedef struct {
 JNIEXPORT jlong JNICALL FN(create)(JNIEnv *env UNUSED, jclass type UNUSED) {
     Session *s = calloc(1, sizeof(*s));
     if (s && !(s->reader = fp_create())) { free(s); return 0; }
+    if (s) fp_enable_surround(s->reader);
     return (jlong)(intptr_t)s;
 }
 
@@ -41,12 +42,24 @@ JNIEXPORT jbyteArray JNICALL FN(read)(JNIEnv *env, jclass type UNUSED, jlong han
     int rc = fp_read(r, &s);
     if (rc > 0 && (s.size <= 0 || s.size > 4194304)) rc = -1;
     jlong values[] = {rc < 0 ? (fp_retryable(r) ? -2 : -1) : rc, s.kind, s.pts_us,
-                      s.duration_us, s.sample_rate, s.key_frame, s.interlaced};
-    (*env)->SetLongArrayRegion(env, meta, 0, 7, values);
+                      s.duration_us, s.sample_rate, s.key_frame, s.interlaced, s.channels};
+    (*env)->SetLongArrayRegion(env, meta, 0, 8, values);
     if (rc <= 0) return NULL;
     jbyteArray bytes = (*env)->NewByteArray(env, s.size);
     if (bytes) (*env)->SetByteArrayRegion(env, bytes, 0, s.size, (const jbyte *)s.data);
     return bytes;
+}
+
+// Each audio packet belongs to one renderer. Fold it in place after the
+// AudioTrack accepts the selected layout and before the first write.
+JNIEXPORT jint JNICALL FN(mix51)(JNIEnv *env, jclass type UNUSED, jbyteArray packet,
+                                jint channels, jboolean boost) {
+    jsize bytes = (*env)->GetArrayLength(env, packet);
+    uint8_t *pcm = (*env)->GetPrimitiveArrayCritical(env, packet, NULL);
+    if (!pcm) return -1;
+    int count = fp_mix_51(pcm, bytes, pcm, bytes, channels, boost);
+    (*env)->ReleasePrimitiveArrayCritical(env, packet, pcm, 0);
+    return count;
 }
 
 JNIEXPORT jstring JNICALL FN(track)(JNIEnv *env, jclass type UNUSED, jlong handle, jint index) {

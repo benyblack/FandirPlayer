@@ -20,7 +20,7 @@ extension FPSample {
 // before borrowed reader or queue bytes go out of scope.
 func buffer(byteCount: Int, format: CMFormatDescription,
             pts: CMTime, duration: CMTime, count: Int,
-            fill: (UnsafeMutableRawBufferPointer) -> Void) throws -> CMSampleBuffer {
+            fill: (UnsafeMutableRawBufferPointer) throws -> Void) throws -> CMSampleBuffer {
     guard count > 0, byteCount > 0, byteCount % count == 0 else { throw PlayerError("Invalid buffer size") }
     var block: CMBlockBuffer?
     try check(CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil,
@@ -32,7 +32,7 @@ func buffer(byteCount: Int, format: CMFormatDescription,
     try check(CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &length,
         totalLengthOut: nil, dataPointerOut: &address), "Access sample")
     guard let address, length == byteCount else { throw PlayerError("Noncontiguous sample") }
-    fill(UnsafeMutableRawBufferPointer(start: address, count: byteCount))
+    try fill(UnsafeMutableRawBufferPointer(start: address, count: byteCount))
     var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
     var size = byteCount / count
     var sample: CMSampleBuffer?
@@ -45,11 +45,18 @@ func buffer(byteCount: Int, format: CMFormatDescription,
 
 struct PCMBufferFactory {
     private var format: CMAudioFormatDescription?
-    mutating func make(_ input: FPSample) throws -> CMSampleBuffer {
+    mutating func make(_ input: FPSample, outputChannels: Int? = nil,
+                       dialogueBoost: Bool = false) throws -> CMSampleBuffer {
         guard input.channels == 2 || input.channels == 6, input.sample_rate > 0 else {
             throw PlayerError("Invalid PCM format")
         }
-        let channels = UInt32(input.channels)
+        let output = outputChannels ?? Int(input.channels)
+        guard output == 2 || (output == 6 && input.channels == 6),
+              let data = input.data, input.size > 0, input.size % (input.channels * 2) == 0 else {
+            throw PlayerError("Invalid PCM or output layout")
+        }
+        let frames = Int(input.size / (input.channels * 2))
+        let channels = UInt32(output)
         let stride = channels * 2
         let asbd = format?.audioStreamBasicDescription
         if asbd?.mSampleRate != Double(input.sample_rate) || asbd?.mChannelsPerFrame != channels {
@@ -64,11 +71,17 @@ struct PCMBufferFactory {
                 formatDescriptionOut: &format), "Describe PCM")
         }
         guard let format else { throw PlayerError("Missing audio format") }
-        guard let data = input.data, input.size > 0, Int(input.size) % Int(stride) == 0 else { throw PlayerError("Invalid PCM") }
-        return try buffer(byteCount: Int(input.size), format: format,
+        let bytes = frames * Int(stride)
+        return try buffer(byteCount: bytes, format: format,
                           pts: input.time, duration: CMTime(value: 1, timescale: input.sample_rate),
-                          count: Int(input.size) / Int(stride)) {
-            $0.copyMemory(from: UnsafeRawBufferPointer(start: data, count: Int(input.size)))
+                          count: frames) { destination in
+            if input.channels == 6 {
+                let written = fp_mix_51(data, input.size, destination.bindMemory(to: UInt8.self).baseAddress,
+                                        Int32(bytes), Int32(output), dialogueBoost ? 1 : 0)
+                guard written == bytes else { throw PlayerError("PCM mix failed") }
+            } else {
+                destination.copyMemory(from: UnsafeRawBufferPointer(start: data, count: bytes))
+            }
         }
     }
 }

@@ -90,10 +90,10 @@ def collect(kit, revision, archive, digest, env):
             product = kit / "Vendor/CFandir.xcframework" / APPLE[sdk][0] / "libCFandir.a"
             platform = output(kit, "xcrun", "--sdk", sdk, "--show-sdk-version")
         suffix = ".c.o" if sdk == "android" else ".o"
-        wrappers = ["Fields", "Policy", "Reader"]
+        wrappers = ["Audio", "Fields", "Policy", "Reader"]
         if sdk == "android":
-            wrappers.insert(0, "Bridge")
-        require(sorted(p.name for p in objects) == [name + suffix for name in wrappers],
+            wrappers.append("Bridge")
+        require(sorted(p.name for p in objects) == sorted(name + suffix for name in wrappers),
                 f"Unexpected wrapper objects for {sdk}")
         for obj in objects:
             shutil.copyfile(obj, target / obj.name)

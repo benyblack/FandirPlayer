@@ -64,9 +64,21 @@ The [shared policy](Sources/CFandir/Policy.c) also normalizes large live timesta
 
 The reader returns compressed video. The optional field decoder has a separate C interface. Each video sample is one H.264 or HEVC access unit in decode order. Audio is native-endian signed 16-bit PCM at the source rate. Stereo is the default. Call `fp_enable_surround` before reading to preserve a known 5.1 layout or fold wider layouts into 5.1. Use `FPSample.channels` for the interleaved stride. Presentation timestamps and durations share a microsecond timeline. Consume or copy each sample before the next read. One thread owns a reader, with `fp_cancel` available to a second thread before destruction.
 
+## Audio output
+
+On Apple platforms, use `FandirPlayer(audioOutput: .auto, dialogueBoost: false, selectOutput: ...)`. The host sets up the audio session. The selector receives a candidate channel count on the serial playback worker before audio starts. Return the number of usable outputs after negotiating the route. An unavailable or rejected 5.1 request should return 2. Compare `metrics.audioChannels` with `metrics.outputChannels` to see the decoded and rendered layouts. The host can restore its prior preference after `finishStopping()`.
+
+| Mode | Behavior |
+| --- | --- |
+| Auto | Follow the host's route choice. Without route information, choose stereo. |
+| Stereo | Always render two channels, including for a 5.1 input. |
+| Surround | Prefer 5.1 for a matching source. The host should verify the route and select stereo when unavailable. Without an Apple selector this delegates 5.1 routing to the OS. |
+
+Both adapters use the same PCM mixer. It folds the center equally into left and right, keeps each surround on its own side, and omits the effects-only LFE channel from stereo. The weights sum to unity at full scale. Dialogue Boost increases center level relative to the other channels by about 6 dB. It normalizes the stereo mix and attenuates the other five channels for 5.1 output. It does not isolate speech or alter native stereo tracks. Set preferences when creating the player. There is no upmix or encoded passthrough.
+
 ## Android TV
 
-Build with `Scripts/build-android.sh && Scripts/android-aar.sh` and import `.build/FandirPlayer.aar` in an arm64-v8a app (API 26+). Packaging requires JDK 17+ and Android SDK platform 36. The [adapter](Android/src/dev/fandir/player/FandirPlayer.java) sends progressive Annex B to MediaCodec, presents to a host Surface and uses AudioTrack for stereo output and timing. The listener runs on the playback worker. The host manages audio focus and posts UI updates on the main thread.
+Build with `Scripts/build-android.sh && Scripts/android-aar.sh` and import `.build/FandirPlayer.aar` in an arm64-v8a app (API 26+). Packaging requires JDK 17+ and Android SDK platform 36. The [adapter](Android/src/dev/fandir/player/FandirPlayer.java) sends progressive Annex B to MediaCodec, presents to a host Surface and uses AudioTrack for PCM output and timing. The listener runs on the playback worker. The host manages audio focus and posts UI updates on the main thread.
 
 ```java
 FandirPlayer player = new FandirPlayer(surface, false, state -> logState(state));
@@ -75,6 +87,8 @@ player.start(pathOrHttpURL, true);
 player.close();
 player.awaitStopped(); // off the UI thread, before releasing the Surface
 ```
+
+For audio policy, pass `AudioOutputMode`, a Dialogue Boost flag, and the active output's `AudioDeviceInfo` after the listener. Auto considers HDMI, ARC, eARC and USB audio devices. Surround also considers other devices advertising six-channel PCM. A missing route, unsupported layout or rejected 5.1 track gets a local stereo mix. Supply a fresh route when reopening after a device change. The original constructor remains stereo-safe. Use `decodedChannels()` and `outputChannels()` to inspect the two layouts.
 
 The adapter feeds the earliest queued PCM up to 280 ms ahead of the video presentation time. This lets AudioTrack keep advancing while video waits for its deadline. Read `audioUnderruns()` alongside `rebuffers()` and `positionUs()` to distinguish audio starvation from deliberate buffering. For live HEVC, if the first decoder blocks input for 1.25 seconds before producing a picture, the player can try another decoder. Playback and file decoding retain the five-second input timeout.
 

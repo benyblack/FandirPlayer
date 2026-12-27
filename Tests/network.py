@@ -30,4 +30,5 @@ with interrupted_stream() as url, ThreadingHTTPServer(("127.0.0.1", 0), partial(
     Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     subprocess.run([".build/reader-test", f"{base}/index.m3u8"], check=True)
-    subprocess.run(["swift", "test"], check=True, env={**os.environ, "FP_TEST_INTERRUPTED": url, "FP_TEST_FAILURE": base + "/offline"})
+    subprocess.run(["swift", "test"], check=True, env={**os.environ, "FP_TEST_INTERRUPTED": url, "FP_TEST_FAILURE": base + "/offline",
+        "FP_TEST_FIELDS": base + "/fields.m3u8"})

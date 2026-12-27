@@ -103,4 +103,21 @@ final class ReliabilityTests: XCTestCase {
         XCTAssertEqual(b?.state, .opening)
         await single.stop()
     }
+
+    @MainActor
+    func testInterlacedSegmentsStartOnFieldDecoder() async throws {
+        guard let source = ProcessInfo.processInfo.environment["FP_TEST_FIELDS"] else {
+            throw XCTSkip("Use Scripts/test.sh")
+        }
+        let player = FandirPlayer(muted: true)
+        defer { player.stop() }
+        player.start(try XCTUnwrap(URL(string: source)), mode: .live, reconnectOnEOF: false)
+        for _ in 0..<120 {
+            if player.state == .playing && player.position > 0.4 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(player.state, .playing)
+        XCTAssertTrue(player.deinterlacing)
+        XCTAssertEqual(player.metrics.retries, 0)
+    }
 }

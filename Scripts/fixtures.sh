@@ -26,3 +26,4 @@ printf '1\n00:00:01,000 --> 00:00:03,000\nFirst cue\n\n2\n00:00:04,000 --> 00:00
 ffmpeg -v error -y -i Demo/Media/h264.mp4 -i .build/controls/text.srt -map 0:v -map 0:a -map 0:a -map 1:s \
   -metadata:s:a:0 language=eng -metadata:s:a:1 language=fra -metadata:s:s:0 language=eng -c copy Demo/Media/tracks.mkv
 ffmpeg -v error -y -i Demo/Media/h264.ts -c copy -f hls -hls_time 1 -hls_list_size 0 .build/controls/index.m3u8
+ffmpeg -v error -y -i Demo/Media/tff.ts -c copy -f hls -hls_time 1 -hls_list_size 0 .build/controls/fields.m3u8

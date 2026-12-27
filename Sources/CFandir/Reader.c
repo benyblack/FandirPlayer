@@ -21,7 +21,7 @@ struct FPReader {
     AVFrame *frame;
     uint8_t *pcm;
     int video, audio, kind, rate;
-    bool draining, live, retryable, local, secure, opened;
+    bool draining, live, retryable, local, secure, opened, checked_fields, fields;
     int subtitle, corrupt;
     int64_t deadline;
     FPTimeline timelines[2];
@@ -270,6 +270,31 @@ static int emit_audio(FPReader *r, FPSample *s, bool reconfigured) {
     return 1;
 }
 
+// Segment demuxers sometimes omit field order, even when each access
+// unit is a single field. Inspect one random access unit before selecting
+// a platform decoder. FFmpeg owns the padded, Annex B packet.
+static bool field_coded(FPReader *r, const AVCodecParameters *par, const AVPacket *p) {
+    if (par->field_order > AV_FIELD_PROGRESSIVE) return true;
+    if (r->kind != FP_H264 || r->checked_fields || !(p->flags & AV_PKT_FLAG_KEY) ||
+        par->field_order != AV_FIELD_UNKNOWN) return r->fields;
+    r->checked_fields = true;
+    AVCodecParserContext *parser = av_parser_init(AV_CODEC_ID_H264);
+    AVCodecContext *context = avcodec_alloc_context3(NULL);
+    if (parser && context) {
+        uint8_t *out;
+        int size;
+        parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+        int used = av_parser_parse2(parser, context, &out, &size, p->data, p->size, p->pts, p->dts, p->pos);
+        if (used >= 0)
+            r->fields = parser->picture_structure == AV_PICTURE_STRUCTURE_TOP_FIELD ||
+                        parser->picture_structure == AV_PICTURE_STRUCTURE_BOTTOM_FIELD ||
+                        parser->field_order > AV_FIELD_PROGRESSIVE;
+    }
+    if (parser) av_parser_close(parser);
+    avcodec_free_context(&context);
+    return r->fields;
+}
+
 static int read_sample(FPReader *r, FPSample *s) {
     r->deadline = av_gettime_relative() + 12000000;
     AVPacket *p = r->packet;
@@ -319,7 +344,7 @@ static int read_sample(FPReader *r, FPSample *s) {
             CHECK(av_bsf_send_packet(r->filter, p), "Submit video");
             CHECK(av_bsf_receive_packet(r->filter, p), "Convert video");
             const AVCodecParameters *par = r->format->streams[r->video]->codecpar;
-            *s = (FPSample){ .interlaced = par->field_order > AV_FIELD_PROGRESSIVE,
+            *s = (FPSample){ .interlaced = field_coded(r, par, p),
                              .reorder_depth = par->video_delay, .kind = r->kind, .data = p->data, .size = p->size,
                              .key_frame = !!(p->flags & AV_PKT_FLAG_KEY),
                              .pts_us = timestamp(r, r->video, p->pts),

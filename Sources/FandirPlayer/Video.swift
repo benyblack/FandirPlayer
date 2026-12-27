@@ -41,7 +41,10 @@ final class Video {
     var deinterlacing: Bool { backend is FieldDecoder }
 
     func decode(_ input: FPSample) throws -> [CMSampleBuffer] {
-        if backend == nil {
+        // The reader can resolve missing field order at the first keyframe
+        // after earlier packets have only supplied parameter sets.
+        if backend == nil || (input.kind == FP_H264 && input.interlaced != 0 &&
+                              input.key_frame != 0 && !deinterlacing) {
             if input.kind == FP_H264 && (input.interlaced != 0 || softwareAVC) {
                 backend = try FieldDecoder()
             } else {

@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from Scripts import release
@@ -95,10 +96,20 @@ esac
         for product in products:
             product.parent.mkdir(parents=True)
             product.write_bytes(release.MARKER)
+        def write_aar(content):
+            with zipfile.ZipFile(self.root / "Relinked/FandirPlayer.aar", "w") as archive:
+                archive.writestr("classes.jar", b"adapter")
+                archive.writestr("jni/arm64-v8a/libfandir.so", content)
+        write_aar(release.ORIGINAL)
+        with self.assertRaisesRegex(ValueError, "AAR native binary mismatch"):
+            release.verify_binaries(self.root, True)
+        write_aar(release.MARKER)
         release.verify_binaries(self.root, True)
         for product in products:
             with self.subTest(target=product.parent.name):
                 product.write_bytes(release.ORIGINAL)
+                if product == products[-1]:
+                    write_aar(release.ORIGINAL)
                 with self.assertRaisesRegex(ValueError, "Unexpected FFmpeg"):
                     release.verify_binaries(self.root, True)
                 product.write_bytes(release.MARKER)

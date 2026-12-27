@@ -149,3 +149,16 @@ class ReliabilityTests(unittest.TestCase):
         for values in ([100, -1], [100], [], [100, 0]):
             with self.assertRaises(ValueError):
                 validate_switches(dict(status="played", switchMs=values), 2)
+
+    def test_validation_rows_preserve_separate_revisions_and_escape_names(self):
+        from Benchmark.dashboard import validation
+        row = dict(engine="fandir", revision="followup", schema=2, device="TV", tvOS="27",
+                   observedMs=7201000, name="<script>", status="played", longestVideoGapMs=100,
+                   peakRSSMiB=90, cpuPercent=27.8, checkpoints=[dict(elapsedMs=60000, rssMiB=80,
+                   updates=1098, cpuPercent=24)])
+        rendered = validation([row], dict(row, revision="earlier"))
+        self.assertIn("followup", rendered)
+        self.assertIn("1,098", rendered)
+        self.assertNotIn("<script>", rendered)
+        with self.assertRaises(ValueError):
+            validation([row], dict(row, device="other"))

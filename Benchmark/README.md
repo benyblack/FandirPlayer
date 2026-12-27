@@ -97,3 +97,31 @@ Use the format filter and expand individual results for timings. A trial starts 
 The default startup limit is 10 seconds. Observation continues for five seconds after confirmation. Use `--timeout` and `--watch` to change them. Samples are taken roughly every 50 ms. VLC uses 2,000 ms network caching to match the normal Fandir adapter. The time at which its statistics update can lag the actual picture. AVPlayer output buffers can arrive ahead of presentation. Timings are useful for diagnosis but are not frame-accurate screen measurements.
 
 The app requests muted audio on each engine. Tests do not establish audible output, lip sync, visual fidelity, live latency, energy use or endurance. The simulator may use software decoding, and cold-start results on physical hardware can differ. The current FandirPlayer build only includes MPEG-TS and Matroska demuxers. Treat failures on MP4 and HLS as coverage gaps.
+
+## Benchmark Lab 2.0
+
+A signed Release build reports schema 2 telemetry on the same 50 ms observation loop. The app samples resident memory every half second, CPU time for the process and minute checkpoints. The counters include measurement overhead. With FandirPlayer the lab also records decoded video, frames discarded for lateness, stereo sample frames, PCM timestamp gaps, queue size, reconnects and timestamp repairs. The difference between enqueued track endpoints is a scheduling diagnostic. It cannot establish audible lip sync. The output remains muted.
+
+### Reproducible failures and switches
+
+Run after installing the signed benchmark. The server exposes generated clips only. Use a private interface reachable from the TV.
+
+```sh
+Scripts/check-buffering.py --apple-tv "$APPLE_TV" --host "$LAN_IP"
+Scripts/check-reliability.py --apple-tv "$APPLE_TV" --host "$LAN_IP"
+```
+
+The reliability suite requires actual pixel changes, an advancing clock near the end and nonempty PCM. It runs progressive H.264 and HEVC, interlaced H.264, a timestamp jump, a flagged damaged packet, a broken connection and three seconds at 64 KiB/s. It then alternates H.264 and HEVC for 100 channel changes in one process. It waits for the old player to finish stopping. A failed tune is recorded as -1. The first warmup is separate.
+
+### Soak runs
+
+For private suites choose a channel and a movie longer than the observation window. A 30-minute session uses 1800 seconds, a two-hour one uses 7200 seconds. A real motionless scene can register as a gap with `--motion`. Check the clock gap and decoder counters too. The Apple TV stays occupied until each run finishes.
+
+```sh
+Scripts/benchmark.py suite.json --apple-tv "$APPLE_TV" --ids channel --fandir-only --motion --watch 1800
+Scripts/benchmark.py --apple-tv "$APPLE_TV" --emby "$SERVER" --movie 'Example film@mkv' --fandir-only --motion --watch 7200
+Scripts/report.py comparison.jsonl --baseline earlier.jsonl --controls short.jsonl long.jsonl \
+    --reliability faults.jsonl switches.jsonl movie.jsonl live.jsonl -o Reports/lab.html
+```
+
+A break in the connection to the developer computer may lose a pending trial. The app emits results at the end of each run. Separate reliability rows retain their own revision and timing. Use the same device model and tvOS release as the comparison group. Choose `finite: true` in a suite entry for a finite recording replayed with live buffer settings.

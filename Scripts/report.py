@@ -8,6 +8,10 @@ from itertools import combinations
 import json
 from pathlib import Path
 from statistics import median
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from Benchmark.dashboard import telemetry, validation
 
 ENGINES = {"fandir": "FandirPlayer", "vlc": "VLC", "avplayer": "AVPlayer"}
 
@@ -92,7 +96,7 @@ The final column shows the last observed video and clock signals. A fresh buffer
 <th>Last video / clock</th></tr></thead>{body}</table></aside>"""
 
 
-def report(rows, day="", baseline=None, controls=None):
+def report(rows, day="", baseline=None, controls=None, reliability=None):
     if not rows:
         raise ValueError("No trials")
     groups, runs = defaultdict(list), defaultdict(dict)
@@ -196,6 +200,11 @@ def report(rows, day="", baseline=None, controls=None):
                 body += "<div>Field deinterlacing active</div>"
             if "rebuffers" in r:
                 body += f"<div>Rebuffers {int(r['rebuffers'])}</div>"
+            for key, label in (("pcmFrames", "PCM sample frames"), ("maxAudioGapMs", "Largest PCM timestamp gap (ms)"),
+                               ("peakQueueBytes", "Peak queue (bytes)"), ("lateFrames", "Dropped late pictures"),
+                               ("decodeMs", "Decoder time (ms)"), ("retries", "Retries"), ("peakRSSMiB", "Peak RSS (MiB)")):
+                if key in r:
+                    body += f"<div>{label} {int(r[key]):,}</div>"
             body += "</details></td>"
         body += "</tr>"
     buttons = "".join(f'<option>{escape(key)}</option>' for key in groups)
@@ -213,7 +222,7 @@ th{{background:#1b303a}}th:first-child,td:first-child{{width:31%}}summary{{curso
 .pass,header{{color:#75ebce}}.miss{{color:#ffbf88}}header{{letter-spacing:.13em;font-weight:700;font-size:13px}}
 select{{float:right;background:#203742;color:white;font:inherit;border:1px solid #36535b;padding:5px;border-radius:6px}}
 details div{{margin:5px 0}}tr:hover{{background:#172d36}}
-</style><main><header>FANDIRPLAYER &nbsp; / &nbsp; BENCHMARK LAB</header>
+</style><main><header>FANDIRPLAYER &nbsp; / &nbsp; BENCHMARK LAB 2.0</header>
 <h1>Playback comparison</h1>
 <p>{escape(day) + " · " if day else ""}{escape(device)} · tvOS {escape(version)} · Release · {len(first)} inputs · {len(rows)} trials · Player revision {escape(revision)}</p>
 <h2>Playback by format</h2>
@@ -224,6 +233,8 @@ Compare timing on the same inputs below. The engines expose different signals.</
 {outages}
 {paired}
 {repeat}
+{telemetry(rows)}
+{validation(reliability, rows[0])}
 <h2><select aria-label="Filter trials" onchange="for (let row of document.querySelectorAll('[data-group]')) row.hidden=this.selectedIndex>0 && row.dataset.group!==this.value">
 <option>All formats</option>{buttons}</select>Individual trials</h2>
 <p>Expand a result for timing details. All times start when the app begins loading the source.</p>
@@ -245,6 +256,7 @@ if __name__ == "__main__":
     parser.add_argument("-o", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, help="FandirPlayer-only trials from a previous build")
     parser.add_argument("--controls", type=Path, nargs=2, help="Short and long outage results")
+    parser.add_argument("--reliability", nargs="+", type=Path, help="Separate fault, switch or soak logs")
     args = parser.parse_args()
     def read(paths):
         return [json.loads(line) for path in paths for line in path.read_text().splitlines()]
@@ -258,4 +270,4 @@ if __name__ == "__main__":
         except ValueError:
             pass
     day = dates.pop() + " UTC" if len(dates) == 1 else ""
-    args.o.write_text(report(data, day, baseline, controls), encoding="utf-8")
+    args.o.write_text(report(data, day, baseline, controls, read(args.reliability or [])), encoding="utf-8")

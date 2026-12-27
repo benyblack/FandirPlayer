@@ -1,6 +1,6 @@
 # FandirPlayer
 
-A standalone playback library for MPEG transport streams and Matroska files. The first prototype uses a portable C reader, an Apple renderer and a SwiftUI test app. It has no dependency on Fandir, VLCKit or an IPTV account.
+A standalone playback library for MPEG transport streams, Matroska, MP4 and clear HTTP Live Streaming. A portable FFmpeg reader feeds Apple and Android renderers. It has no dependency on Fandir, VLCKit or an IPTV account.
 
 ## Run the demo
 
@@ -33,6 +33,8 @@ player.start(url, mode: .live)  // Use player.start(url) for on-demand media.
 
 Update the layer frame on layout. Observe `state`, `isBuffering`, `rebufferCount`, `deinterlacing` and `hardwareDecoding`, and read `position` in seconds. Use `pause()`, `play()` and `stop()`. Create a new instance for a new URL or replay. The app owns the audio session, interruptions and navigation. See [Demo/Lab.swift](Demo/Lab.swift) for SwiftUI integration.
 
+For on-demand sources use `seek(to:)`, `setRate(_:)` (0.5–2), `selectAudio(_:)` and `selectSubtitle(_:)`. Track identifiers come from `tracks`. Pass nil to disable subtitles. Draw the current `subtitle` string in the host view. Changing selection reopens the input and seeks back. Await `finishStopping()` after `stop()` to serialize connection ownership.
+
 ## Live playback
 
 Choose `.live` explicitly for a linear channel. A transport stream can also be an on-demand recording.
@@ -40,7 +42,11 @@ The implementation separates three decisions.
 
 1. **Read and probe.** The portable reader limits live stream analysis to 300 ms of media and 512 KiB of probe data. Codec detection has a separate three-packet budget per stream. These limits do not bound wall time or the wait for a key frame. If an AAC packet contains several frames, the reader derives missing timestamps from the last real timestamp and the exact number of samples.
 2. **Decode.** H.264 marked interlaced uses the portable software decoder and BWDIF. It emits one progressive picture per field in presentation order. The Apple adapter copies NV12 into pooled display surfaces. Progressive H.264 and HEVC use VideoToolbox. Live H.264 uses the reported reorder depth when available. Other cases retain the six-picture default.
-3. **Present.** A producer copies borrowed access units and PCM to a bounded [live queue](Sources/FandirPlayer/LiveBuffer.swift). It stops reading at 256 packets, 4 MiB or about 1.5 seconds of compressed video. The consumer joins at the first displayable picture, discards earlier audio and targets 60 ms of video before starting. The synchronizer holds audio and video together if the queue runs dry and video headroom drops to 15 ms. Recovery targets 300 ms, 600 ms and then 900 ms of queued video after successive holds. A full queue or end of input allows immediate draining. The consumer cancels and joins the producer before releasing the reader.
+3. **Present.** A producer copies borrowed access units and PCM to a bounded [live queue](Sources/FandirPlayer/LiveBuffer.swift). It stops reading at 256 packets, 4 MiB or about 1.5 seconds of compressed video. The consumer joins at the first displayable picture, discards earlier audio and targets 60 ms of video before starting. The synchronizer holds audio and video together if the queue runs dry and video headroom drops to 15 ms. Recovery starts at 300 ms, adds measured delivery deficit and increases after successive holds up to 900 ms. A full queue or end of input allows immediate draining. The consumer cancels and joins the producer before releasing the reader.
+
+The [shared policy](Sources/CFandir/Policy.c) also normalizes large live timestamp jumps. Live network failures retry after 250, 500 and 1000 ms, with a new budget after sustained playback. Live network EOF reconnects automatically. Use `reconnectOnEOF: false` for finite live fixtures. The Apple player publishes opening, playing, paused, seeking, buffering, recovering, ended, stopped and failed states. Inspect `metrics` for queue and decoder statistics.
+
+[LiveTuner](Sources/FandirPlayer/LiveTuner.swift) owns one channel by default. Hosts with an available connection can opt into `allowSpareConnection` and call `prepare(_:)` with a predicted URL. One muted prediction expires after five seconds. Await `tune(_:)` and attach the resulting display layer. Use `await tuner.stop()` when leaving the screen. The library stores no channel history.
 
 ## Platform boundary
 
@@ -54,7 +60,19 @@ The implementation separates three decisions.
 
 The reader returns compressed video. The optional field decoder has a separate C interface. Each video sample is one H.264 or HEVC access unit in decode order. Audio is native-endian signed 16-bit stereo at the source rate. Presentation timestamps and durations share a microsecond timeline. Consume or copy each sample before the next read. One thread owns a reader, with `fp_cancel` available to a second thread before destruction.
 
-The intended Android TV adapter will submit Annex B data to MediaCodec, render to a Surface and drive video timing from AudioTrack. The native library currently has no JNI wrapper, Android UI, MediaCodec adapter or audio output. Its transport supports files and HTTP. The Apple build also enables HTTPS.
+## Android TV
+
+Build with `Scripts/build-android.sh && Scripts/android-aar.sh` and import `.build/FandirPlayer.aar` in an arm64-v8a app (API 26+). Packaging requires JDK 17+ and Android SDK platform 36. The [adapter](Android/src/dev/fandir/player/FandirPlayer.java) sends progressive Annex B to MediaCodec, presents to a host Surface and uses AudioTrack for stereo output and timing. The listener runs on the playback worker. The host manages audio focus and posts UI updates on the main thread.
+
+```java
+FandirPlayer player = new FandirPlayer(surface, false, state -> logState(state));
+player.start(pathOrHttpURL, true);
+// On teardown
+player.close();
+player.awaitStopped(); // off the UI thread, before releasing the Surface
+```
+
+For resume and track selection supply the desired microsecond position, audio ID and subtitle ID when starting a fresh session. The adapter reports text cues to the host. To test real output buffers on a disposable ARM64 emulator run `ANDROID_SERIAL=emulator-5554 Scripts/test-android.sh` with Android build tools 36.0.0.
 
 ## Verification
 
@@ -63,7 +81,7 @@ Scripts/test.sh
 Scripts/build-android.sh
 ```
 
-The test script generates six clips, checks the C reader over files and loopback HTTP, then runs the Swift tests on macOS. Tests cover non-silent PCM, timeline alignment, 180 pictures per progressive clip, 300 pictures at 20 ms intervals for both field orders, presentation order, shareable pixel buffers, pause and resume, completion, cancellation and open failure. A loopback server interrupts delivery for four seconds at the two-second key frame. The test checks a stationary playback clock, one recovery, continued playback and a complete drain. The fixture server uses ffprobe from the command-line FFmpeg installation. To check a similar local clip that has a tone or soundtrack and aligned endpoints, pass an absolute path to `Scripts/test-core.sh`.
+The test script generates progressive, interlaced and multitrack clips, checks the C reader over files and loopback HTTP, then runs the Swift tests on macOS. Tests cover non-silent PCM, timeline alignment, 180 pictures per progressive clip, 300 pictures at 20 ms intervals for both field orders, presentation order, shareable pixel buffers, pause and resume, completion, cancellation and open failure. A loopback server interrupts delivery for four seconds at the two-second key frame. The test checks a stationary playback clock, one recovery, continued playback and a complete drain. The fixture server uses ffprobe from the command-line FFmpeg installation. To check a similar local clip that has a tone or soundtrack and aligned endpoints, pass an absolute path to `Scripts/test-core.sh`.
 
 For Android builds on macOS, install the Android SDK, NDK 29.0.14206865, CMake 3.22.1 and Ninja. Override `ANDROID_HOME`, `ANDROID_NDK_HOME` or `CMAKE` for other local paths. With a connected ARM64 test device, the following runs the native test after fixture generation.
 
@@ -73,12 +91,12 @@ adb push .build/android/libfandir.so .build/android/reader-test Demo/Media/* /da
 adb shell 'cd /data/local/tmp/fandir-player && LD_LIBRARY_PATH=. ./reader-test "$PWD"/*.ts "$PWD"/*.mkv'
 ```
 
-## Prototype limits
+## Qualification limits
 
-- Test media covers H.264 and HEVC with AAC in TS and AC-3 in MKV. The audio build also enables E-AC-3, MP2 and MP3. The first version plays one selected audio stream in stereo.
-- Streams need usable timestamps, stable formats and correct field signaling. The field path handles 8-bit 4:2:0 H.264. Long sessions, discontinuities, HDR, high bitrates and thermal load still need qualification.
-- Seeking, track switching, subtitles, automatic reconnect and audio device recovery are outside this first implementation. No HLS demuxer is included.
-- Keep this build local for development. Before distribution, review the exact FFmpeg configuration, corresponding source, notices and relinking materials for the static builds. The source and license files are in `.build/vendor/ffmpeg-8.1.4/` after bootstrap. No release packaging is included.
+- Selected audio is mixed to stereo. Text tracks support plain SubRip, WebVTT and MOV text payloads. Rendering, styling and bitmap subtitles need further work.
+- Apple HTTPS is enabled. Android currently supports files and HTTP. Use trusted sources. Encrypted HLS, DRM and custom request headers are outside the current profile.
+- The Apple field renderer accepts 8-bit 4:2:0 H.264. The Android adapter rejects signaled interlaced content. Validate hardware decoding, HDR, thermal load, audio routes and long playback on each target device before deployment.
+- The benchmark measures muted playback. PCM continuity and scheduled timestamps cannot validate speaker output or physical lip sync.
 
 ## Benchmark Lab
 
@@ -86,7 +104,7 @@ The [tvOS Benchmark Lab](Benchmark/README.md) runs FandirPlayer, TVVLCKit and AV
 
 ## Release kits
 
-Each [library release](https://github.com/benyblack/FandirPlayer/releases) includes one verified archive containing the Apple XCFramework, Android TV native library, matching FFmpeg source, adapter objects, build recipes and notices. Use the named kit and its checksum for [offline relinking](RELINK.md). Maintainers can run `Scripts/release.py` from a clean checkout or use the [release workflow](docs/licensing.md#library-release-pipeline).
+Each [library release](https://github.com/benyblack/FandirPlayer/releases) includes one verified archive containing the Apple XCFramework, Android TV native library and AAR, matching FFmpeg source, adapter objects, build recipes and notices. Use the named kit and its checksum for [offline relinking](RELINK.md). Maintainers can run `Scripts/release.py` from a clean checkout or use the [release workflow](docs/licensing.md#library-release-pipeline).
 
 ## License and contributions
 

@@ -1,0 +1,66 @@
+"""Render redacted, independently versioned validation rows beside comparison trials."""
+from html import escape
+from statistics import median
+
+
+def telemetry(rows):
+    if not any(row.get("schema") == 2 for row in rows):
+        return ""
+    body = ""
+    for engine in ("fandir", "vlc", "avplayer"):
+        sample = [r for r in rows if r["engine"] == engine and r["status"] == "played"
+                  and r.get("schema") == 2]
+        if not sample:
+            continue
+        def mid(field):
+            values = [float(r[field]) for r in sample if r.get(field) is not None]
+            return f"{median(values):.1f}" if values else "—"
+        body += (f'<tr><td>{engine}</td><td>{len(sample)}</td><td>{mid("cpuPercent")}%</td>'
+                 f'<td>{mid("peakRSSMiB")} MiB</td><td>{mid("longestVideoGapMs")} ms</td></tr>')
+    return f"""<h2>Resources during successful starts</h2>
+<p>Each figure is a median across successful trials for that player. The mix of formats varies by engine.
+CPU includes the benchmark process and 100% corresponds to one core. Memory is the sampled peak resident set.
+A gap measures time between probe signals and can include batched counter updates.</p>
+<aside><table><thead><tr><th>Player</th><th>Trials</th><th>CPU</th><th>Peak memory</th>
+<th>Longest video gap</th></tr></thead>{body}</table></aside>"""
+
+
+def validation(rows, current):
+    if not rows:
+        return ""
+    body = ""
+    for row in rows:
+        if (row.get("schema") != 2 or row["engine"] != "fandir" or
+            (row["device"], row["tvOS"]) != (current["device"], current["tvOS"])):
+            raise ValueError("Validation requires same-device Benchmark Lab 2 FandirPlayer results")
+        label = escape(row["name"])
+        seconds = row["observedMs"] / 1000
+        detail = f'{seconds:,.1f} s · {escape(row["revision"])}'
+        status = escape(row["status"])
+        if "switchMs" in row:
+            good = sorted(v for v in row["switchMs"] if v > 0)
+            evidence = f'{len(good)}/{len(row["switchMs"])} changes'
+            if good:
+                evidence += f'<small>Median {median(good):,.0f} ms · p95 {good[(95*len(good)-1)//100]:,} ms</small>'
+        else:
+            evidence = (f'{row["longestVideoGapMs"]:,} ms max video gap'
+                        f'<small>{row.get("rebuffers", 0)} holds · {row.get("retries", 0)} reconnects · '
+                        f'{row.get("jumps", 0)} timestamp repairs · {row.get("corruptPackets", 0)} discarded</small>')
+            if row.get("pixelCheck"):
+                evidence += '<small>Pixel changes sampled</small>'
+        body += (f'<tr><td>{label}<small>{detail}</small></td><td>{status}</td><td>{evidence}</td>'
+                 f'<td>{row["peakRSSMiB"]} MiB<small>{row["cpuPercent"]:.1f}% CPU</small></td></tr>')
+        checkpoints = row.get("checkpoints", [])
+        if checkpoints:
+            updates = "Switches" if "switchMs" in row else "Picture updates"
+            samples = "".join(f'<tr><td>{v["elapsedMs"]/1000:,.1f}</td><td>{v["rssMiB"]}</td>'
+                              f'<td>{v["updates"]:,}</td><td>{v["cpuPercent"]:.1f}%</td></tr>' for v in checkpoints)
+            body += (f'<tr><td colspan="4"><details><summary>{len(checkpoints)} checkpoints</summary>'
+                     f'<table><thead><tr><th>Elapsed (s)</th><th>RSS (MiB)</th><th>{updates}</th>'
+                     f'<th>CPU</th></tr></thead>{samples}</table></details></td></tr>')
+    return f"""<h2>Separate reliability runs</h2>
+<p>Build and duration appear under each input. These runs are excluded from the three-player timings.
+A forced pause can count as a stall even when playback recovers. Pixel checks can flag real still scenes.
+The switch test keeps the process alive and measures teardown through first picture.</p>
+<aside><table><thead><tr><th>Input</th><th>Observation</th><th>Evidence</th><th>Peak memory</th></tr></thead>
+{body}</table></aside>"""
